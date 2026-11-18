@@ -109,6 +109,69 @@ function normalizeText(text: string): string {
     .trim();
 }
 
+function isWeatherDataOrForecastQuery(norm: string): boolean {
+  const dataQueryPatterns = [
+    // Perguntas de previsão / ocorrência
+    /\bvai chover\b/,
+    /\bvai ter chuva\b/,
+    /\bvai dar chuva\b/,
+    /\bvai cair chuva\b/,
+    /\bvai esfriar\b/,
+    /\bvai esquentar\b/,
+    /\bvai fazer frio\b/,
+    /\bvai fazer calor\b/,
+    /\bvai ventar\b/,
+    /\bvai ter vento\b/,
+    /\bvai ter temporal\b/,
+    /\bvai ter tempestade\b/,
+    /\bsera que (?:chove|vai chover|esfria|vai esfriar|esquenta|vai esquentar|venta|vai ventar)\b/,
+    /\bquando (?:vai chover|chove|para de chover|comeca a chover)\b/,
+    // Interrogações sobre valores ou condições
+    /\bqual (?:sera |vai ser |e )?(?:a )?(?:temperatura|previsao|velocidade|forca do vento|sensacao|probabilidade|chance|maxima|minima|quantidade)\b/,
+    /\bquais (?:sao )?as temperaturas\b/,
+    /\bquantos graus\b/,
+    /\bquanto (?:vai chover|chove|choveu|de chuva)\b/,
+    /\bquantos mm\b/,
+    /\bcomo (?:vai ficar|ficara|estara|esta|fica|estao|vai ser|sera) (?:o |a |os )?(?:tempo|clima|temperatura|vento|chuva|dia|noite)\b/,
+    // Status / condições meteorológicas
+    /\bcondicoes (?:do tempo|climaticas|atuais|meteorologicas)\b/,
+    /\bprevisao (?:do tempo|meteorologica|para|de hoje|de amanha|da semana|dos proximos)\b/,
+    /\beventos meteorologicos\b/,
+    // Variações e comparações temporais
+    /\bcompare\b/,
+    /\bcomparar\b/,
+    /\bcomparacao\b/,
+    /\bem relacao a ontem\b/,
+    /\bem relacao a semana passada\b/,
+    /\bmais quente que\b/,
+    /\bmais frio que\b/,
+    /\bmais chuva que\b/,
+    /\bmenos chuva que\b/,
+    /\bchoveu mais\b/,
+    /\bchoveu menos\b/,
+    /\bdiferenca de temperatura\b/,
+    /\bvariacao (?:da |de )?temperatura\b/,
+    /\bevolucao (?:da |do )?(?:temperatura|chuva|vento)\b/,
+    // Verificações de chance / probabilidade / risco de fenômeno
+    /\b(?:tem|ha|existe) (?:previsao|chance|probabilidade|risco)\b/,
+    /\bchance de chuva\b/,
+    /\bprobabilidade de chuva\b/,
+    /\brisco de (?:chuva|temporal|tempestade|ventania)\b/,
+    /\bvolume de chuva\b/,
+    /\bacumulado de chuva\b/,
+    /\bprevisao de (?:rajadas?|ventania|vento|tempestade|temporal|chuva|calor|frente fria)\b/,
+    /\b(?:rajadas?|ventania|frente fria|onda de calor)\b.*\b(?:hoje|amanha|depois de amanha|terca|quarta|quinta|sexta|sabado|domingo|semana|sorocaba|campus|unip)\b/,
+    /\b(?:hoje|amanha|depois de amanha|terca|quarta|quinta|sexta|sabado|domingo|semana|sorocaba|campus|unip)\b.*\b(?:rajadas?|ventania|frente fria|onda de calor)\b/,
+    // Perguntas sobre calor/frio no momento
+    /\b(?:esta|ta|faz|fazendo) (?:muito )?(?:calor|frio|quente|gelado)\b/,
+    // Combinações de tempo/data com variável em perguntas diretas
+    /\b(?:hoje|amanha|depois de amanha|noite|tarde|manha|madrugada|fim de semana|proximos dias|esta semana)\b.*\b(?:chuva|chover|temperatura|graus|vento|ventar|clima|tempo)\b/,
+    /\b(?:chuva|chover|temperatura|graus|vento|ventar|clima|tempo)\b.*\b(?:hoje|amanha|depois de amanha|noite|tarde|manha|madrugada|fim de semana|proximos dias|esta semana)\b/,
+  ];
+
+  return dataQueryPatterns.some((pattern) => pattern.test(norm));
+}
+
 function detectLocalChartTopic(text: string): ChartType | null {
   const norm = normalizeText(text);
 
@@ -138,25 +201,84 @@ function detectLocalChartTopic(text: string): ChartType | null {
     return null;
   }
 
-  // 2. Perguntas conceituais, teóricas ou explicativas NÃO exibem gráficos
+  // 2. Perguntas educativas, conceituais, teóricas ou curiosidades NÃO exibem gráficos
   const conceptualPatterns = [
+    // Definições e significados
     /\bo que e\b/,
     /\bo que sao\b/,
+    /\bo que seria\b/,
     /\bo que significa\b/,
     /\bo que quer dizer\b/,
+    /\bdefina\b/,
+    /\bdefinicao\b/,
+    /\bdefinicoes\b/,
+    /\bconceito de\b/,
+    /\bconceitos de\b/,
+    /\bqual o conceito\b/,
+    /\bqual a diferenca\b/,
+    /\bdiferenca entre\b/,
+    // Motivos, causas e razões
     /\bpor que\b/,
     /\bporque\b/,
     /\bqual o motivo\b/,
     /\bqual a razao\b/,
+    /\bo que causa(m)?\b/,
+    /\bo que gera(m)?\b/,
+    /\bo que provoca(m)?\b/,
+    /\bo que produz\b/,
+    /\bqual a causa\b/,
+    /\bqual a origem\b/,
+    /\bde onde vem\b/,
+    // Como funciona / como se forma / como surge
+    /\bcomo (?:se )?forma(m)?\b/,
+    /\bcomo (?:se )?cria(m)?\b/,
+    /\bcomo (?:se )?origina(m)?\b/,
+    /\bcomo (?:se )?produz(em)?\b/,
+    /\bcomo (?:se )?gera(m)?\b/,
+    /\bcomo surge(m)?\b/,
+    /\bcomo acontece(m)?\b/,
     /\bcomo ocorre(m)?\b/,
     /\bcomo funciona(m)?\b/,
-    /\bcomo se forma(m)?\b/,
-    /\bformacao de nuvens\b/,
-    /\bqual a diferenca\b/,
-    /\bpressao atmosferica\b/,
-    /\bumidade do ar\b/,
-    /\bdefina\b/,
+    /\bcomo se da\b/,
+    // Explicações e didática
     /\bexplique\b/,
+    /\bexplicar\b/,
+    /\bexplicacao\b/,
+    /\bexplicacoes\b/,
+    /\bme ensine\b/,
+    /\bensine\b/,
+    /\bensinar\b/,
+    /\baprender sobre\b/,
+    /\baula sobre\b/,
+    // Curiosidades e fatos gerais
+    /\bcuriosidade\b/,
+    /\bcuriosidades\b/,
+    /\bfato(s)? sobre\b/,
+    /\bfatos historicos\b/,
+    // Finalidade, utilidade e medição conceitual
+    /\bpara que serve(m)?\b/,
+    /\bqual a utilidade\b/,
+    /\bqual a funcao\b/,
+    /\bcomo medir\b/,
+    /\bcomo se mede\b/,
+    /\bcomo e medid[oa]\b/,
+    /\bcomo calcular\b/,
+    /\bcomo se calcula\b/,
+    /\bquem descobriu\b/,
+    /\bquem inventou\b/,
+    /\bhistoria d[ao]\b/,
+    // Instrumentos quando perguntado sobre o aparelho
+    /\bo que e (?:um )?(?:anemometro|barometro|pluviometro|higrometro|termometro)\b/,
+    /\bpara que serve (?:o |um )?(?:anemometro|barometro|pluviometro|higrometro|termometro)\b/,
+    /\bcomo funciona (?:o |um )?(?:anemometro|barometro|pluviometro|higrometro|termometro)\b/,
+    // Temas teóricos puros
+    /\bformacao de nuvens\b/,
+    /\bciclo da agua\b/,
+    /\bciclo hidrologico\b/,
+    /\binversao termica\b/,
+    /\befeito estufa\b/,
+    /\bcamada de ozonio\b/,
+    /\bponto de orvalho\b/,
     /\bpor que a temperatura diminui\b/,
   ];
   if (conceptualPatterns.some((pattern) => pattern.test(norm))) {
@@ -314,6 +436,12 @@ function detectLocalChartTopic(text: string): ChartType | null {
     absurdTemperatureKeywords.some((keyword) => norm.includes(keyword)) ||
     /\b(?:canivete|meteoro)\b/.test(norm)
   ) {
+    return null;
+  }
+
+  // A simples menção a uma variável não é motivo para exibir gráfico.
+  // É necessário que o usuário esteja solicitando informações sobre dados, condições ou previsões meteorológicas.
+  if (!isWeatherDataOrForecastQuery(norm)) {
     return null;
   }
 

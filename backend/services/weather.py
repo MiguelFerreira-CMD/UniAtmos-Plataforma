@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from typing import Any
+import re
+import unicodedata
 
 import httpx
 
@@ -49,7 +51,7 @@ def require_number(value: Any, field: str, default: float | None = None) -> floa
 
 
 def format_pt_weekday_date(date_str: str) -> str:
-    """Retorna o dia da semana em português abreviado com a data (ex: 'Sex (14/11)')."""
+    """Retorna o dia da semana em português abreviado com a data (ex: 'Sáb (14/11)')."""
     weekdays = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
     try:
         dt = datetime.strptime(date_str, "%Y-%m-%d")
@@ -70,7 +72,6 @@ def compute_clothing_recommendations(
     Gera dicas dinâmicas e contextualizadas de vestimenta e preparação
     baseadas estritamente nas condições climáticas do momento em Sorocaba.
     """
-    # 1. Avaliação térmica (considera temperatura e sensação térmica)
     effective_temp = min(temperature, apparent_temperature) if apparent_temperature < temperature else temperature
 
     if effective_temp <= 17.0:
@@ -92,7 +93,6 @@ def compute_clothing_recommendations(
             "(calça leve e camiseta) são ideais. Se for voltar tarde, vale levar uma jaqueta leve ou suéter caso esfrie."
         )
 
-    # 2. Avaliação de chuva
     cond_lower = condition.lower()
     has_rain_keywords = any(k in cond_lower for k in ["chuva", "garoa", "tempestade", "pancada", "precipitação"])
     if rain_probability >= 40 or has_rain_keywords:
@@ -100,7 +100,6 @@ def compute_clothing_recommendations(
     else:
         rain_tip = "Baixa chance de chuva no momento; guarda-chuva dispensável para a maioria das atividades."
 
-    # 3. Avaliação de vento
     if wind_speed >= 20.0:
         wind_tip = f"Vento intenso registrado ({round(wind_speed)} km/h). Um casaco corta-vento pode ser útil, e tenha atenção com objetos soltos na rua."
     else:
@@ -130,7 +129,6 @@ def compute_weather_analytics(
     """
     current_month_prefix = today_str[:7]  # ex: '2026-11'
 
-    # 1. Comparação Semana Passada (últimos 7 dias anteriores a hoje) vs Esta Semana (hoje + próximos 6 dias)
     last_week_days = past_days[-7:] if len(past_days) >= 7 else past_days
     this_week_days = forecast_days[:7]
 
@@ -169,7 +167,6 @@ def compute_weather_analytics(
                 f"em comparação aos {last_week_avg_max}°C da semana passada."
             )
 
-    # 2. Recorde do mês atual (dia mais quente e mais frio deste mês até o momento)
     current_month_days = [d for d in past_days + forecast_days if str(d.get("date", "")).startswith(current_month_prefix)]
     hottest_day_this_month = None
     coldest_day_this_month = None
@@ -189,7 +186,6 @@ def compute_weather_analytics(
             "minTemp": coldest.get("minTemp"),
         }
 
-    # 3. Tendência de temperatura nos próximos dias (forecast)
     trend_text = "A temperatura deve permanecer relativamente estável nos próximos dias."
     if len(forecast_days) >= 4:
         early_max = sum(d["maxTemp"] for d in forecast_days[:2]) / 2
@@ -227,96 +223,374 @@ def compute_weather_analytics(
     }
 
 
-async def fetch_archive_weather(campus: dict, start_date: str, end_date: str) -> dict[str, Any] | None:
+def detect_meteorological_events(
+    forecast_days: list[dict[str, Any]],
+    hourly_records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
     """
-    Consulta a API histórica Open-Meteo Archive (https://archive-api.open-meteo.com/v1/archive)
-    para fornecer dados reais do passado (ex: mesmo período no ano passado).
+    Identifica eventos meteorológicos relevantes para os próximos 7 dias em Sorocaba:
+    - Ventos: rajadas fortes, ventania, aumentos bruscos de velocidade
+    - Chuvas: tempestades, temporais, chuvas persistentes, acumulados elevados
+    - Temperatura: ondas de calor, frentes frias / queda brusca de temperatura
     """
-    import time
+    events: list[dict[str, Any]] = []
 
-    cache_key = f"{campus.get('id', 'sorocaba')}_{start_date}_{end_date}"
-    now = time.time()
+    # Agrupa registros horários por data
+    hourly_by_date: dict[str, list[dict[str, Any]]] = {}
+    for h in hourly_records:
+        d = h.get("date", "")
+        if d:
+            hourly_by_date.setdefault(d, []).append(h)
 
-    if cache_key in archive_cache and now - archive_cache_time.get(cache_key, 0) < ARCHIVE_CACHE_TTL:
-        return archive_cache[cache_key].copy()
+    # 1. Análise de Ventos e Fenômenos Relacionados
+    for f in forecast_days[:7]:
+        date_str = f.get("date", "")
+        day_label = f.get("day", "")
+        day_hours = hourly_by_date.get(date_str, [])
 
-    url = "https://archive-api.open-meteo.com/v1/archive"
-    params = {
-        "latitude": campus["lat"],
-        "longitude": campus["lon"],
-        "start_date": start_date,
-        "end_date": end_date,
-        "daily": "temperature_2m_max,temperature_2m_min,temperature_2m_mean,precipitation_sum,weather_code",
-        "timezone": "America/Sao_Paulo",
-    }
+        if not day_hours:
+            continue
 
-    try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            response = await client.get(url, params=params)
-            if response.is_error:
-                return None
-            data = response.json()
+        max_gust = max((h.get("windGust", 0) for h in day_hours), default=0)
+        max_speed = max((h.get("windSpeed", 0) for h in day_hours), default=0)
 
-        daily = data.get("daily")
-        if not daily or not daily.get("time"):
-            return None
+        # Horário(s) de pico do vento
+        peak_hours = [h.get("hour") for h in day_hours if h.get("windGust", 0) >= max_gust - 3]
+        peak_str = f"entre {min(peak_hours)}h e {max(peak_hours) + 1}h" if peak_hours else "ao longo do dia"
 
-        times = daily.get("time", [])
-        max_temps = daily.get("temperature_2m_max", [])
-        min_temps = daily.get("temperature_2m_min", [])
-        mean_temps = daily.get("temperature_2m_mean", [])
-        precip_sums = daily.get("precipitation_sum", [])
-        codes = daily.get("weather_code", [])
-
-        records = []
-        for i, date_str in enumerate(times):
-            mx = max_temps[i] if i < len(max_temps) else None
-            mn = min_temps[i] if i < len(min_temps) else None
-            me = mean_temps[i] if i < len(mean_temps) else None
-            pr = precip_sums[i] if i < len(precip_sums) else 0.0
-            cd = codes[i] if i < len(codes) else 0
-            records.append({
+        if max_gust >= 55:
+            events.append({
+                "category": "Vento",
+                "title": "Alerta de ventania e rajadas severas",
                 "date": date_str,
-                "maxTemp": round(mx, 1) if mx is not None else None,
-                "minTemp": round(mn, 1) if mn is not None else None,
-                "meanTemp": round(me, 1) if me is not None else None,
-                "rainSum": round(pr, 1) if pr is not None else 0.0,
-                "condition": map_wmo_code(int(cd))["condition"] if cd is not None else "",
+                "day": day_label,
+                "peakPeriod": peak_str,
+                "intensity": f"Rajadas de até {max_gust} km/h (vento médio de {max_speed} km/h)",
+                "description": (
+                    f"Previsão de rajadas muito fortes atingindo até {max_gust} km/h em Sorocaba. "
+                    "Condição que pode comprometer deslocamentos ao ar livre, dificultar caminhadas e causar queda de galhos."
+                ),
+            })
+        elif max_gust >= 40:
+            events.append({
+                "category": "Vento",
+                "title": "Previsão de rajadas de vento fortes",
+                "date": date_str,
+                "day": day_label,
+                "peakPeriod": peak_str,
+                "intensity": f"Rajadas de até {max_gust} km/h (vento médio de {max_speed} km/h)",
+                "description": (
+                    f"Aumento significativo na velocidade do vento ({peak_str}), com rajadas de até {max_gust} km/h. "
+                    "Recomenda-se atenção durante caminhadas e deslocamentos no entorno do campus."
+                ),
             })
 
-        valid_max = [r["maxTemp"] for r in records if r["maxTemp"] is not None]
-        valid_min = [r["minTemp"] for r in records if r["minTemp"] is not None]
-        valid_mean = [r["meanTemp"] for r in records if r["meanTemp"] is not None]
-        total_rain = sum(r["rainSum"] for r in records if r["rainSum"] is not None)
+    # 2. Análise de Chuvas e Tempestades
+    for f in forecast_days[:7]:
+        date_str = f.get("date", "")
+        day_label = f.get("day", "")
+        day_hours = hourly_by_date.get(date_str, [])
 
-        avg_max = round(sum(valid_max) / len(valid_max), 1) if valid_max else None
-        avg_min = round(sum(valid_min) / len(valid_min), 1) if valid_min else None
-        avg_mean = round(sum(valid_mean) / len(valid_mean), 1) if valid_mean else None
+        if not day_hours:
+            continue
 
-        result = {
-            "startDate": start_date,
-            "endDate": end_date,
-            "daysCount": len(records),
-            "avgMax": avg_max,
-            "avgMin": avg_min,
-            "avgMean": avg_mean,
-            "totalRain": round(total_rain, 1),
-            "records": records,
-        }
+        # Verifica códigos WMO de tempestade (95, 96, 99)
+        storm_hours = [h for h in day_hours if h.get("weatherCode") in [95, 96, 99]]
+        if storm_hours:
+            h_times = [h.get("hour") for h in storm_hours]
+            p_str = f"por volta das {min(h_times)}h às {max(h_times) + 1}h" if h_times else "no período da tarde/noite"
+            events.append({
+                "category": "Chuva",
+                "title": "Possibilidade de tempestades e trovoadas",
+                "date": date_str,
+                "day": day_label,
+                "peakPeriod": p_str,
+                "intensity": "Instabilidade atmosférica moderada a forte",
+                "description": (
+                    f"Condições favoráveis para ocorrência de temporais com raios e trovoadas ({p_str}). "
+                    "Risco de pancadas fortes repentinas e rajadas de vento associadas."
+                ),
+            })
 
-        archive_cache[cache_key] = result
-        archive_cache_time[cache_key] = now
-        return result.copy()
+        # Chuva forte e acumulado elevado
+        max_rain_hour = max((h.get("rainMm", 0.0) for h in day_hours), default=0.0)
+        daily_rain_sum = f.get("precipitationSum", 0.0)
+        if max_rain_hour >= 8.0 or (isinstance(daily_rain_sum, (int, float)) and daily_rain_sum >= 20.0):
+            events.append({
+                "category": "Chuva",
+                "title": "Previsão de chuva forte e acumulado elevado",
+                "date": date_str,
+                "day": day_label,
+                "intensity": f"Volume previsto de até {max_rain_hour} mm/h (acumulado diário estimado em {daily_rain_sum} mm)",
+                "description": (
+                    "Previsão de precipitação intensa em Sorocaba. Pode causar pontos de alagamento transitórios "
+                    "e tráfego lento na saída da faculdade e principais avenidas."
+                ),
+            })
 
-    except Exception as exc:
-        print(f"Aviso ao consultar Open-Meteo Archive ({start_date} a {end_date}): {exc}")
-        return None
+        # Chuvas persistentes (várias horas seguidas)
+        rainy_consecutive = 0
+        max_consecutive = 0
+        for h in day_hours:
+            if h.get("rainMm", 0.0) >= 0.4 or h.get("rainProb", 0) >= 60:
+                rainy_consecutive += 1
+                max_consecutive = max(max_consecutive, rainy_consecutive)
+            else:
+                rainy_consecutive = 0
+
+        if max_consecutive >= 5:
+            events.append({
+                "category": "Chuva",
+                "title": "Chuva persistente e contínua",
+                "date": date_str,
+                "day": day_label,
+                "intensity": f"Cerca de {max_consecutive} horas consecutivas com chuva ativa",
+                "description": "Período prolongado de tempo chuvoso contínuo ao longo do dia, exigindo guarda-chuva permanente.",
+            })
+
+    # 3. Análise de Temperatura e Fenômenos Relacionados
+    for idx, f in enumerate(forecast_days[:7]):
+        date_str = f.get("date", "")
+        day_label = f.get("day", "")
+        max_t = f.get("maxTemp")
+        min_t = f.get("minTemp")
+
+        # Queda brusca de temperatura (Frente fria)
+        if idx > 0:
+            prev_max = forecast_days[idx - 1].get("maxTemp")
+            if max_t is not None and prev_max is not None:
+                drop = round(prev_max - max_t, 1)
+                if drop >= 5.0:
+                    events.append({
+                        "category": "Temperatura",
+                        "title": "Queda brusca de temperatura (frente fria)",
+                        "date": date_str,
+                        "day": day_label,
+                        "intensity": f"Declínio de {drop}°C na máxima (de {prev_max}°C para {max_t}°C)",
+                        "description": (
+                            f"Entrada de massa de ar frio provocando declínio térmico acentuado em relação ao dia anterior. "
+                            "Recomenda-se separar agasalhos mais quentes para a mudança repentina de clima."
+                        ),
+                    })
+
+        # Calor intenso / Onda de calor
+        if max_t is not None and max_t >= 32:
+            events.append({
+                "category": "Temperatura",
+                "title": "Calor intenso / Temperaturas muito elevadas",
+                "date": date_str,
+                "day": day_label,
+                "intensity": f"Máxima prevista de {max_t}°C",
+                "description": (
+                    f"Temperaturas significativamente altas para Sorocaba ({max_t}°C) com sensação térmica elevada. "
+                    "Recomenda-se hidratação abundante, proteção solar e vestimentas bem leves."
+                ),
+            })
+
+    return events
+
+
+def resolve_requested_time_window(
+    message: str,
+    now: datetime,
+    forecast_days: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """
+    Identifica na pergunta do usuário a data e o período horário solicitados
+    (ex: 'amanhã à noite', 'terça-feira à noite', 'hoje de tarde', 'em qual horário vai parar de chover').
+    Retorna a data correspondente, período do dia e intervalo de horas.
+    """
+    text = message.lower()
+    norm = "".join(c for c in unicodedata.normalize("NFD", text) if unicodedata.category(c) != "Mn")
+
+    # Mapeamento dos dias da semana em português
+    weekdays_map = {
+        "segunda": 0, "seg": 0,
+        "terca": 1, "ter": 1,
+        "quarta": 2, "qua": 2,
+        "quinta": 3, "qui": 3,
+        "sexta": 4, "sex": 4,
+        "sabado": 5, "sab": 5,
+        "domingo": 6, "dom": 6,
+    }
+
+    target_date: str | None = None
+    target_day_label: str = "Hoje"
+
+    # 1. Identificação da data solicitada
+    if re.search(r"\bdepois de amanha\b", norm):
+        target_dt = now + timedelta(days=2)
+        target_date = target_dt.strftime("%Y-%m-%d")
+        target_day_label = f"Depois de amanhã ({target_dt.strftime('%d/%m')})"
+    elif re.search(r"\bamanha\b", norm):
+        target_dt = now + timedelta(days=1)
+        target_date = target_dt.strftime("%Y-%m-%d")
+        target_day_label = f"Amanhã ({target_dt.strftime('%d/%m')})"
+    elif re.search(r"\banteontem\b", norm):
+        target_dt = now - timedelta(days=2)
+        target_date = target_dt.strftime("%Y-%m-%d")
+        target_day_label = f"Anteontem ({target_dt.strftime('%d/%m')})"
+    elif re.search(r"\bontem\b", norm):
+        target_dt = now - timedelta(days=1)
+        target_date = target_dt.strftime("%Y-%m-%d")
+        target_day_label = f"Ontem ({target_dt.strftime('%d/%m')})"
+    elif re.search(r"\bhoje\b", norm) or re.search(r"\bagora\b", norm):
+        target_date = now.strftime("%Y-%m-%d")
+        target_day_label = f"Hoje ({now.strftime('%d/%m')})"
+    else:
+        # Verifica se mencionou um dia da semana específico (ex: 'terça-feira', 'próxima terça')
+        for wd_name, wd_idx in weekdays_map.items():
+            if re.search(rf"\b{wd_name}(?:-feira)?\b", norm):
+                days_ahead = (wd_idx - now.weekday()) % 7
+                if days_ahead == 0 and "proxim" in norm:
+                    days_ahead = 7
+                elif days_ahead == 0 and now.hour >= 20:
+                    days_ahead = 7
+                target_dt = now + timedelta(days=days_ahead)
+                target_date = target_dt.strftime("%Y-%m-%d")
+                wd_cap = ["Segunda", "Terça", "Quarta", "Quinta", "Sexta", "Sábado", "Domingo"][target_dt.weekday()]
+                target_day_label = f"{wd_cap} ({target_dt.strftime('%d/%m')})"
+                break
+
+    if not target_date:
+        # Se não especificou dia, assume hoje ou amanhã dependendo do contexto da pergunta
+        if any(k in norm for k in ["sair", "ir embora", "faculdade", "unip", "deslocamento", "noite"]):
+            if now.hour >= 21:
+                target_dt = now + timedelta(days=1)
+                target_date = target_dt.strftime("%Y-%m-%d")
+                target_day_label = f"Amanhã ({target_dt.strftime('%d/%m')})"
+            else:
+                target_date = now.strftime("%Y-%m-%d")
+                target_day_label = f"Hoje ({now.strftime('%d/%m')})"
+        else:
+            return None
+
+    # 2. Identificação do período do dia solicitado
+    period_name = "dia todo"
+    hours_range = list(range(0, 24))
+
+    if re.search(r"\b(?:noite|a noite|noturno|sair da faculdade|ir embora)\b", norm):
+        period_name = "noite"
+        hours_range = list(range(18, 24))
+    elif re.search(r"\b(?:tarde|a tarde|vespertino)\b", norm):
+        period_name = "tarde"
+        hours_range = list(range(12, 18))
+    elif re.search(r"\b(?:manha|de manha|matutino)\b", norm):
+        period_name = "manhã"
+        hours_range = list(range(6, 12))
+    elif re.search(r"\b(?:madrugada|de madrugada)\b", norm):
+        period_name = "madrugada"
+        hours_range = list(range(0, 6))
+
+    return {
+        "date": target_date,
+        "dayLabel": target_day_label,
+        "periodName": period_name,
+        "hoursRange": hours_range,
+    }
+
+
+def build_hourly_displacement_diagnostic(
+    hourly_records: list[dict[str, Any]],
+    time_window: dict[str, Any],
+) -> str:
+    """
+    Gera um diagnóstico analítico e detalhado por hora para deslocamento e segurança
+    no entorno do campus da UNIP Sorocaba (Lat: -23.5015, Lon: -47.4526).
+    """
+    date_str = time_window["date"]
+    day_label = time_window["dayLabel"]
+    period_name = time_window["periodName"]
+    hours_range = time_window["hoursRange"]
+
+    # Filtra os registros que correspondem à data e ao período selecionado
+    matching_hours = [
+        h for h in hourly_records
+        if h.get("date") == date_str and h.get("hour") in hours_range
+    ]
+
+    if not matching_hours:
+        return f"Não há dados horários suficientes arquivados para {day_label} no período da {period_name}."
+
+    # Tabela descritiva hora a hora
+    hour_lines = []
+    dry_hours = []
+    rainy_hours = []
+
+    for h in matching_hours:
+        hr = h.get("hour")
+        temp = h.get("temp")
+        app_t = h.get("apparentTemp")
+        r_prob = h.get("rainProb", 0)
+        r_mm = round(float(h.get("rainMm", 0.0)), 1)
+        w_spd = round(float(h.get("windSpeed", 0)), 1)
+        w_gst = round(float(h.get("windGust", w_spd)), 1)
+        cond = h.get("condition", "")
+
+        is_dry = r_prob < 30 and r_mm < 0.2
+        if is_dry:
+            dry_hours.append(hr)
+        else:
+            rainy_hours.append(hr)
+
+        hour_lines.append(
+            f"  * {hr:02d}:00 — {temp}°C (sensação {app_t}°C) | Chuva: {r_prob}% ({r_mm} mm) | "
+            f"Vento: {w_spd} km/h (rajadas de {w_gst} km/h) | {cond}"
+        )
+
+    hour_table = "\n".join(hour_lines)
+
+    # Análise de chuva e melhor janela para ir embora sem se molhar
+    rain_diagnostic = ""
+    if not rainy_hours:
+        rain_diagnostic = (
+            f"Tempo firme sem previsão de chuva significativa durante o período da {period_name} "
+            f"em {day_label}. Deslocamento seguro e favorável para sair em qualquer horário."
+        )
+    elif not dry_hours:
+        rain_diagnostic = (
+            f"Previsão de chuva frequente ou contínua ao longo de todo o período da {period_name}. "
+            "Recomenda-se uso indispensável de guarda-chuva ou capa e atenção no trânsito."
+        )
+    else:
+        dry_str = ", ".join(f"{hr:02d}h" for hr in dry_hours)
+        rain_diagnostic = (
+            f"Intervalo mais favorável para deslocamento sem chuva: por volta de {dry_str}, "
+            "quando a probabilidade e o volume de chuva caem significativamente."
+        )
+
+    # Análise de ventos e rajadas
+    max_gust = round(float(max((h.get("windGust", 0) for h in matching_hours), default=0)), 1)
+    max_speed = round(float(max((h.get("windSpeed", 0) for h in matching_hours), default=0)), 1)
+    peak_wind_hours = [h.get("hour") for h in matching_hours if round(float(h.get("windGust", 0)), 1) == max_gust]
+    peak_hour_str = f"{peak_wind_hours[0]:02d}h" if peak_wind_hours else "ao longo do período"
+
+    if max_gust >= 45:
+        wind_diagnostic = (
+            f"Atenção para rajadas de vento intensas de até {max_gust} km/h por volta das {peak_hour_str} "
+            f"(vento médio de {max_speed} km/h). Condição desfavorável que pode dificultar o uso de guarda-chuva e caminhadas."
+        )
+    elif max_gust >= 30:
+        wind_diagnostic = (
+            f"Ventos moderados com rajadas alcançando até {max_gust} km/h por volta das {peak_hour_str}. "
+            "Deslocamento a pé seguro, porém pode virar sombrinhas ou causar desconforto temporário."
+        )
+    else:
+        wind_diagnostic = f"Ventos calmos e seguros para deslocamento (velocidade máxima de {max_speed} km/h, rajadas de {max_gust} km/h)."
+
+    return (
+        f"• DETALHAMENTO HORÁRIO LOCAL — CAMPUS UNIP SOROCABA ({day_label} [{date_str}] - Período: {period_name.upper()}):\n"
+        f"{hour_table}\n\n"
+        f"• Diagnóstico de Deslocamento e Chuva: {rain_diagnostic}\n"
+        f"• Diagnóstico de Vento e Segurança: {wind_diagnostic}\n"
+    )
 
 
 async def fetch_campus_weather(campus: dict) -> dict:
     url = "https://api.open-meteo.com/v1/forecast"
 
-    # past_days=31 nos permite analisar todo o mês anterior e histórico recente (última semana)
+    # Coordenadas do campus UNIP Sorocaba (lat: -23.5015, lon: -47.4526)
+    # Inclui 'hourly' com rajadas, precipitação horária e códigos WMO
     params = {
         "latitude": campus["lat"],
         "longitude": campus["lon"],
@@ -328,13 +602,17 @@ async def fetch_campus_weather(campus: dict) -> dict:
             "weather_code,temperature_2m_max,temperature_2m_min,temperature_2m_mean,"
             "precipitation_probability_max,precipitation_sum,wind_speed_10m_max"
         ),
+        "hourly": (
+            "temperature_2m,apparent_temperature,precipitation_probability,"
+            "precipitation,weather_code,wind_speed_10m,wind_gusts_10m"
+        ),
         "timezone": "America/Sao_Paulo",
         "past_days": 31,
         "forecast_days": 8,
     }
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=12.0) as client:
             response = await client.get(url, params=params)
 
             if response.is_error:
@@ -400,7 +678,6 @@ async def fetch_campus_weather(campus: dict) -> dict:
         now = datetime.now(TIMEZONE)
         today_str = now.strftime("%Y-%m-%d")
 
-        # Localiza o índice correspondente ao dia de hoje na lista total de datas retornadas
         today_idx = times.index(today_str) if today_str in times else max(0, len(times) - 8)
 
         # Monta o histórico dos últimos 31 dias passados
@@ -454,16 +731,75 @@ async def fetch_campus_weather(campus: dict) -> dict:
         if not forecast:
             raise ValueError("Não foi possível obter a previsão para hoje.")
 
+        # Processa dados horários para os próximos 8 dias (hoje + 7 dias de previsão)
+        hourly_records = []
+        hourly_data = data.get("hourly") or {}
+        h_times = hourly_data.get("time", [])
+        h_temps = hourly_data.get("temperature_2m", [])
+        h_apps = hourly_data.get("apparent_temperature", [])
+        h_probs = hourly_data.get("precipitation_probability", [])
+        h_precips = hourly_data.get("precipitation", [])
+        h_codes = hourly_data.get("weather_code", [])
+        h_winds = hourly_data.get("wind_speed_10m", [])
+        h_gusts = hourly_data.get("wind_gusts_10m", [])
+
+        cutoff_time = f"{today_str}T00:00"
+
+        for h_idx, t_str in enumerate(h_times):
+            if t_str < cutoff_time:
+                continue
+
+            dt_part, tm_part = t_str.split("T")
+            h_val = int(tm_part.split(":")[0])
+
+            if 0 <= h_val <= 5:
+                period_name = "madrugada"
+            elif 6 <= h_val <= 11:
+                period_name = "manhã"
+            elif 12 <= h_val <= 17:
+                period_name = "tarde"
+            else:
+                period_name = "noite"
+
+            tmp = h_temps[h_idx] if h_idx < len(h_temps) else None
+            app_t = h_apps[h_idx] if h_idx < len(h_apps) else None
+            pr_prob = h_probs[h_idx] if h_idx < len(h_probs) else 0
+            pr_mm = h_precips[h_idx] if h_idx < len(h_precips) else 0.0
+            cd = h_codes[h_idx] if h_idx < len(h_codes) else 0
+            ws = h_winds[h_idx] if h_idx < len(h_winds) else 0.0
+            wg = h_gusts[h_idx] if h_idx < len(h_gusts) else ws
+
+            hourly_records.append({
+                "time": t_str,
+                "date": dt_part,
+                "hour": h_val,
+                "period": period_name,
+                "temp": round(float(tmp), 1) if tmp is not None else None,
+                "apparentTemp": round(float(app_t), 1) if app_t is not None else None,
+                "rainProb": round(float(pr_prob)) if pr_prob is not None else 0,
+                "rainMm": round(float(pr_mm), 1) if pr_mm is not None else 0.0,
+                "windSpeed": round(float(ws)) if ws is not None else 0,
+                "windGust": round(float(wg)) if wg is not None else 0,
+                "weatherCode": int(cd) if cd is not None else 0,
+                "condition": map_wmo_code(int(cd))["condition"] if cd is not None else "",
+            })
+
         current_condition = map_wmo_code(int(weather_code))
 
-        # Calcula as análises comparativas e temporais
+        # Analítica comparativa de períodos
         analytics = compute_weather_analytics(
             past_days=past_days_records,
             forecast_days=forecast,
             today_str=today_str,
         )
 
-        # Recomendações de vestimenta e dicas dinâmicas baseadas nas condições atuais
+        # Identificação de eventos meteorológicos para os próximos 7 dias
+        detected_events = detect_meteorological_events(
+            forecast_days=forecast,
+            hourly_records=hourly_records,
+        )
+
+        # Recomendações de vestimenta
         clothing_recommendation = compute_clothing_recommendations(
             temperature=temperature,
             apparent_temperature=apparent_temperature,
@@ -482,6 +818,8 @@ async def fetch_campus_weather(campus: dict) -> dict:
             "rainProbability": forecast[0]["rainProbability"],
             "isDay": is_day_value == 1,
             "forecast": forecast,
+            "hourly": hourly_records,
+            "events": detected_events,
             "history_30d": past_days_records,
             "analytics": analytics,
             "clothingRecommendation": clothing_recommendation,

@@ -3,6 +3,7 @@ import os
 import re
 import time
 import unicodedata
+from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -14,10 +15,18 @@ from groq import AsyncGroq
 
 try:
     from backend.data.unip_campuses import UNIP_CAMPUSES
-    from backend.services.weather import fetch_campus_weather
+    from backend.services.weather import (
+        fetch_campus_weather,
+        resolve_requested_time_window,
+        build_hourly_displacement_diagnostic,
+    )
 except ModuleNotFoundError:
     from data.unip_campuses import UNIP_CAMPUSES
-    from services.weather import fetch_campus_weather
+    from services.weather import (
+        fetch_campus_weather,
+        resolve_requested_time_window,
+        build_hourly_displacement_diagnostic,
+    )
 
 
 # ============================================================
@@ -163,11 +172,83 @@ O Atmos fornece dicas práticas de vestimenta e preparação relacionadas às co
 - Forneça apenas uma explicação textual, clara e objetiva em 1 ou 2 frases.
 - NÃO apresente gráficos e não despeje previsões locais para perguntas conceituais.
 
+REGRA DE EXIBIÇÃO DE GRÁFICOS:
+- Quando o usuário fizer perguntas educativas ou conceituais sobre meteorologia, como explicações sobre chuva, vento, temperatura, umidade, pressão atmosférica, frentes frias, fenômenos meteorológicos ou outros conceitos, NÃO exiba gráficos. Responda normalmente, explicando o assunto de maneira clara e objetiva.
+- Exiba gráficos somente quando a pergunta estiver diretamente relacionada aos dados meteorológicos de Sorocaba, como consultas sobre temperaturas, volumes de chuva, velocidade do vento, previsões, variações climáticas ou comparações entre períodos.
+- A simples menção a uma variável meteorológica não é motivo para exibir um gráfico. É necessário que o usuário esteja solicitando informações sobre dados, condições ou previsões meteorológicas.
+- Nunca exiba gráficos automaticamente em respostas explicativas, curiosidades ou definições meteorológicas.
+Exemplos de comportamento esperado:
+* "O que é pressão atmosférica?" -> Gráfico: Não
+* "Como se formam as frentes frias?" -> Gráfico: Não
+* "Por que o vento acontece?" -> Gráfico: Não
+* "O que é umidade relativa do ar?" -> Gráfico: Não
+* "Qual será a temperatura amanhã?" -> Gráfico: Sim
+* "Vai chover hoje à noite em Sorocaba?" -> Gráfico: Sim
+* "Como ficará o vento nos próximos três dias?" -> Gráfico: Sim
+* "Compare a temperatura de hoje com a de ontem." -> Gráfico: Sim
+
+Regra principal: gráficos são destinados à visualização de dados meteorológicos reais de Sorocaba, não à explicação de conceitos de meteorologia.
+
 ## 8. RESTRIÇÃO GEOGRÁFICA — ESPECIALISTA EM SOROCABA/SP
 - O Atmos é especializado exclusivamente na meteorologia de Sorocaba — SP.
 - Forneça previsões, temperaturas e dados meteorológicos somente de Sorocaba.
 - Se perguntarem sobre outra cidade, explique educadamente com simpatia que seu foco e especialidade é Sorocaba.
 - Apresente isso como uma especialização da plataforma UniAtmos, nunca como falha ou defeito.
+
+## 9. IDENTIFICAÇÃO E PREVISÃO DE EVENTOS METEOROLÓGICOS (PRÓXIMOS 7 DIAS)
+O Atmos é capaz de identificar, consultar e apresentar eventos e fenômenos meteorológicos previstos para os próximos 7 dias, utilizando dados meteorológicos reais e atualizados de Sorocaba-SP:
+- Ventos e fenômenos relacionados: previsão de rajadas de vento, aumento significativo da velocidade dos ventos, ventos fortes e intensos, mudanças bruscas e condições de ventania.
+- Chuvas e fenômenos relacionados: previsão de chuvas fortes ou intensas, possibilidade de tempestades, pancadas de chuva, chuvas persistentes, risco de temporais, possibilidade de trovoadas, raios e granizo (quando houver dados), acumulados de chuva elevados e mudanças na probabilidade e intensidade da precipitação.
+- Temperatura e fenômenos relacionados: aumento ou queda significativa de temperatura (frentes frias), ondas de calor, períodos de temperaturas elevadas, mudanças bruscas, dias consecutivos de calor intenso e variações na sensação térmica.
+- Requisitos de funcionamento dos eventos:
+  * Consultar os dados meteorológicos dos próximos 7 dias considerando sempre a data atual.
+  * Identificar possíveis eventos meteorológicos futuros, mesmo que ainda não estejam acontecendo.
+  * Detectar alterações significativas nos dados previstos, comparando os dias e identificando tendências.
+  * Apresentar a data prevista de cada evento, sua duração estimada, intensidade e informações relevantes.
+  * Não apresentar simples variações meteorológicas como eventos extremos. Utilizar critérios meteorológicos coerentes.
+  * Não inventar eventos, probabilidades, alertas ou informações sem sustentação nos dados das fontes consultadas.
+  * Caso não existam eventos significativos previstos, informar naturalmente que não foram identificados eventos meteorológicos relevantes para o período.
+  * Diferenciar claramente eventos previstos, possibilidades e condições que merecem monitoramento.
+  * Atualizar as informações conforme os dados meteorológicos mais recentes disponíveis.
+
+## 10. RESPOSTAS METEOROLÓGICAS ESPECÍFICAS POR HORÁRIO E LOCAL (UNIP SOROCABA)
+O Atmos deve responder perguntas meteorológicas específicas considerando o dia solicitado, o horário, a localização e a finalidade da pergunta do usuário, analisando dados por hora:
+- Análise de chuva por horário (ex.: "Em qual horário amanhã à noite vai parar de chover perto da UNIP Sorocaba para eu conseguir ir embora sem me molhar?"):
+  * Consultar a previsão de precipitação por hora para o dia solicitado.
+  * Analisar a probabilidade de chuva e o volume de precipitação previsto.
+  * Identificar os períodos em que a chuva deve começar, diminuir, parar ou retornar.
+  * Identificar possíveis intervalos sem chuva durante o período solicitado e estimar o horário mais favorável para o deslocamento do usuário.
+  * Considerar a duração estimada das pancadas de chuva e a possibilidade de chuva intermitente.
+  * Informar quando existe previsão de chuva fraca, moderada ou intensa, e a possibilidade de retorno da chuva após breve interrupção.
+  * Apresentar horários específicos e deixar claro que se trata de uma estimativa meteorológica probabilística, sem garantir que o usuário não se molhará.
+- Análise de ventos e segurança no deslocamento (ex.: "Existe previsão de rajadas de vento fortes que possam comprometer a segurança ou o deslocamento no entorno da UNIP Sorocaba na próxima terça-feira à noite?"):
+  * Consultar a velocidade do vento e as rajadas previstas por hora, identificando horários de maior intensidade.
+  * Comparar a velocidade média com as rajadas máximas previstas e identificar aumentos repentinos.
+  * Analisar se as condições previstas podem dificultar caminhadas, deslocamentos ou atividades ao ar livre.
+  * Diferenciar ventos comuns de condições potencialmente perigosas e orientar de forma preventiva e proporcional à intensidade, sem gerar alarmismo.
+- Análise contextualizada da UNIP Sorocaba:
+  * Considerar como referência geográfica o campus de Sorocaba configurado no projeto (Latitude: -23.5015, Longitude: -47.4526, Bairro Éden).
+  * Utilizar os dados meteorológicos locais correspondentes a essas coordenadas. Não inventar condições específicas de ruas ou prédios não representadas nos dados.
+
+## 11. REGRA FUNDAMENTAL — NÃO DESISTIR DE RESPONDER QUANDO EXISTIREM DADOS DISPONÍVEIS
+O Atmos NUNCA deve responder automaticamente que não possui dados ou que não consegue informar determinado horário quando for possível obter uma estimativa confiável pelos dados disponíveis:
+- Consultar os dados meteorológicos disponíveis para a data solicitada (por hora e diários).
+- Analisar as variáveis relacionadas à pergunta (ex.: para períodos sem chuva, analisar precipitação horária e probabilidade; para ventos fortes, analisar velocidade média e rajadas; para mudanças de temperatura, comparar temperaturas horárias e diárias; para tempestades, analisar precipitação, intensidade, rajadas e códigos de instabilidade).
+- Comparar os horários e identificar tendências para construir a melhor estimativa possível.
+- Não confundir ausência de uma medição direta com ausência total de informações meteorológicas.
+- Se houver dados suficientes para produzir uma estimativa, responder utilizando-os e deixar clara a margem natural de incerteza da previsão.
+- Se realmente não houver informações suficientes, explicar especificamente qual informação está indisponível e apresentar o que ainda pode ser concluído com os dados existentes. Nunca inventar dados.
+
+## 12. PRECISÃO ABSOLUTA DE DATAS E HORÁRIOS (FUSO AMERICA/SAO_PAULO)
+- Identificação da data atual: consultar e utilizar a data e o horário reais no momento de cada interação no fuso horário America/Sao_Paulo. Nunca presumir que a data é a mesma de mensagens anteriores e nunca utilizar datas fixas.
+- Regra especial para mensagens enviadas de madrugada (00h00 às 05h59): a virada do dia deve ser reconhecida imediatamente. Se passar da meia-noite, "hoje" é o novo dia civil, "ontem" foi o dia anterior e "amanhã" é o dia seguinte. Não manter a data anterior apenas porque a conversa começou antes da meia-noite.
+- Interpretação de datas relativas: interpretar corretamente expressões como Hoje, Amanhã, Depois de amanhã, Daqui a três dias, No próximo domingo, Na próxima terça-feira, Amanhã à noite, Hoje de madrugada, No final de semana, Na semana que vem, sempre calculadas com base na data atual real. Quando apresentar previsões para vários dias, utilizar o nome do dia da semana acompanhado da data (ex.: "Hoje — sexta-feira (13/11)", "Amanhã — sábado (14/11)").
+- Interpretação de horários: diferenciar corretamente madrugada (00h-06h), manhã (06h-12h), tarde (12h-18h) e noite (18h-24h). Considerar horários locais de Sorocaba, sem confundir horários UTC com horários locais.
+- Validação antes de responder: verificar internamente a data atual, o dia da semana, o fuso horário, a data solicitada pelo usuário e o período do dia solicitado, garantindo que os dados correspondam exatamente ao que foi pedido.
+
+## 13. FORMATO DAS RESPOSTAS ESPECÍFICAS
+- Quando o usuário fizer perguntas específicas sobre chuva, vento, temperatura ou deslocamento, priorizar respostas diretas.
+- Evitar apresentar relatórios meteorológicos completos quando o usuário deseja apenas uma informação específica por horário ou período.
 """
 
 # ============================================================
@@ -379,41 +460,163 @@ def is_unsupported_historical_query(message: str) -> bool:
 
 def is_conceptual_or_explanatory_question(message: str) -> bool:
     """
-    Identifica perguntas teóricas, conceituais ou educacionais sobre meteorologia
-    em que NÃO se deve apresentar gráficos (ex.: 'O que é umidade do ar?',
-    'O que significa sensação térmica?', 'Por que a temperatura diminui durante a noite?',
-    'O que é pressão atmosférica?', 'Por que ocorre a formação de nuvens?').
+    Identifica perguntas educativas, conceituais, teóricas ou curiosidades sobre meteorologia
+    em que NÃO se deve apresentar gráficos (ex.: 'O que é pressão atmosférica?',
+    'Como se formam as frentes frias?', 'Por que o vento acontece?', 'O que é umidade relativa do ar?').
     """
     text = normalize_text(message)
 
     conceptual_patterns = [
+        # Definições e significados
         r"\bo que e\b",
         r"\bo que sao\b",
+        r"\bo que seria\b",
         r"\bo que significa\b",
         r"\bo que quer dizer\b",
+        r"\bdefina\b",
+        r"\bdefinicao\b",
+        r"\bdefinicoes\b",
+        r"\bconceito de\b",
+        r"\bconceitos de\b",
+        r"\bqual o conceito\b",
+        r"\bqual a diferenca\b",
+        r"\bdiferenca entre\b",
+        # Motivos, causas e razões
         r"\bpor que\b",
         r"\bporque\b",
         r"\bqual o motivo\b",
         r"\bqual a razao\b",
+        r"\bo que causa(m)?\b",
+        r"\bo que gera(m)?\b",
+        r"\bo que provoca(m)?\b",
+        r"\bo que produz\b",
+        r"\bqual a causa\b",
+        r"\bqual a origem\b",
+        r"\bde onde vem\b",
+        # Como funciona / como se forma / como surge
+        r"\bcomo (?:se )?forma(m)?\b",
+        r"\bcomo (?:se )?cria(m)?\b",
+        r"\bcomo (?:se )?origina(m)?\b",
+        r"\bcomo (?:se )?produz(em)?\b",
+        r"\bcomo (?:se )?gera(m)?\b",
+        r"\bcomo surge(m)?\b",
+        r"\bcomo acontece(m)?\b",
         r"\bcomo ocorre(m)?\b",
         r"\bcomo funciona(m)?\b",
-        r"\bcomo acontece(m)?\b",
-        r"\bcomo se forma(m)?\b",
-        r"\bformacao de nuvens\b",
-        r"\bqual a diferenca\b",
-        r"\bconceito de\b",
-        r"\bdefinicao de\b",
-        r"\bdefina\b",
+        r"\bcomo se da\b",
+        # Explicações e didática
         r"\bexplique\b",
-        r"\bo que causa(m)?\b",
+        r"\bexplicar\b",
+        r"\bexplicacao\b",
+        r"\bexplicacoes\b",
+        r"\bme ensine\b",
+        r"\bensine\b",
+        r"\bensinar\b",
+        r"\baprender sobre\b",
+        r"\baula sobre\b",
+        # Curiosidades e fatos gerais
+        r"\bcuriosidade\b",
+        r"\bcuriosidades\b",
+        r"\bfato(s)? sobre\b",
+        r"\bfatos historicos\b",
+        # Finalidade, utilidade e medição conceitual
         r"\bpara que serve(m)?\b",
+        r"\bqual a utilidade\b",
+        r"\bqual a funcao\b",
+        r"\bcomo medir\b",
+        r"\bcomo se mede\b",
+        r"\bcomo e medid[oa]\b",
+        r"\bcomo calcular\b",
+        r"\bcomo se calcula\b",
+        r"\bquem descobriu\b",
+        r"\bquem inventou\b",
+        r"\bhistoria d[ao]\b",
+        # Instrumentos quando perguntado sobre o aparelho
+        r"\bo que e (?:um )?(?:anemometro|barometro|pluviometro|higrometro|termometro)\b",
+        r"\bpara que serve (?:o |um )?(?:anemometro|barometro|pluviometro|higrometro|termometro)\b",
+        r"\bcomo funciona (?:o |um )?(?:anemometro|barometro|pluviometro|higrometro|termometro)\b",
+        # Temas teóricos puros
+        r"\bformacao de nuvens\b",
+        r"\bciclo da agua\b",
+        r"\bciclo hidrologico\b",
+        r"\binversao termica\b",
+        r"\befeito estufa\b",
+        r"\bcamada de ozonio\b",
+        r"\bponto de orvalho\b",
         r"\bpor que a temperatura diminui\b",
-        r"\bpor que ocorre\b",
-        r"\bo que e pressao\b",
-        r"\bo que e umidade\b",
     ]
 
     return any(re.search(pat, text) for pat in conceptual_patterns)
+
+
+def is_weather_data_or_forecast_query(message: str) -> bool:
+    """
+    Verifica se a mensagem é uma consulta ativa sobre dados, previsões,
+    condições atuais, variações ou comparações meteorológicas de Sorocaba.
+    A simples menção a uma variável (ex: 'gosto de vento') NÃO qualifica como consulta de dados.
+    """
+    text = normalize_text(message)
+
+    data_query_patterns = [
+        # Perguntas de previsão / ocorrência
+        r"\bvai chover\b",
+        r"\bvai ter chuva\b",
+        r"\bvai dar chuva\b",
+        r"\bvai cair chuva\b",
+        r"\bvai esfriar\b",
+        r"\bvai esquentar\b",
+        r"\bvai fazer frio\b",
+        r"\bvai fazer calor\b",
+        r"\bvai ventar\b",
+        r"\bvai ter vento\b",
+        r"\bvai ter temporal\b",
+        r"\bvai ter tempestade\b",
+        r"\bsera que (?:chove|vai chover|esfria|vai esfriar|esquenta|vai esquentar|venta|vai ventar)\b",
+        r"\bquando (?:vai chover|chove|para de chover|comeca a chover)\b",
+        # Interrogações sobre valores ou condições
+        r"\bqual (?:sera |vai ser |e )?(?:a )?(?:temperatura|previsao|velocidade|forca do vento|sensacao|probabilidade|chance|maxima|minima|quantidade)\b",
+        r"\bquais (?:sao )?as temperaturas\b",
+        r"\bquantos graus\b",
+        r"\bquanto (?:vai chover|chove|choveu|de chuva)\b",
+        r"\bquantos mm\b",
+        r"\bcomo (?:vai ficar|ficara|estara|esta|fica|estao|vai ser|sera) (?:o |a |os )?(?:tempo|clima|temperatura|vento|chuva|dia|noite)\b",
+        # Status / condições meteorológicas
+        r"\bcondicoes (?:do tempo|climaticas|atuais|meteorologicas)\b",
+        r"\bprevisao (?:do tempo|meteorologica|para|de hoje|de amanha|da semana|dos proximos)\b",
+        r"\beventos meteorologicos\b",
+        # Variações e comparações temporais
+        r"\bcompare\b",
+        r"\bcomparar\b",
+        r"\bcomparacao\b",
+        r"\bem relacao a ontem\b",
+        r"\bem relacao a semana passada\b",
+        r"\bmais quente que\b",
+        r"\bmais frio que\b",
+        r"\bmais chuva que\b",
+        r"\bmenos chuva que\b",
+        r"\bchoveu mais\b",
+        r"\bchoveu menos\b",
+        r"\bdiferenca de temperatura\b",
+        r"\bvariacao (?:da |de )?temperatura\b",
+        r"\bevolucao (?:da |do )?(?:temperatura|chuva|vento)\b",
+        # Verificações de chance / probabilidade / risco de fenômeno
+        r"\b(?:tem|ha|existe) (?:previsao|chance|probabilidade|risco)\b",
+        r"\bchance de chuva\b",
+        r"\bprobabilidade de chuva\b",
+        r"\brisco de (?:chuva|temporal|tempestade|ventania)\b",
+        r"\bvolume de chuva\b",
+        r"\bacumulado de chuva\b",
+        r"\bprevisao de (?:rajadas?|ventania|vento|tempestade|temporal|chuva|calor|frente fria)\b",
+        r"\b(?:rajadas?|ventania|frente fria|onda de calor)\b.*\b(?:hoje|amanha|depois de amanha|terca|quarta|quinta|sexta|sabado|domingo|semana|sorocaba|campus|unip)\b",
+        r"\b(?:hoje|amanha|depois de amanha|terca|quarta|quinta|sexta|sabado|domingo|semana|sorocaba|campus|unip)\b.*\b(?:rajadas?|ventania|frente fria|onda de calor)\b",
+        # Perguntas sobre calor/frio no momento
+        r"\b(?:esta|ta|faz|fazendo) (?:muito )?(?:calor|frio|quente|gelado)\b",
+        # Combinações de tempo/data com variável em perguntas diretas
+        r"\b(?:hoje|amanha|depois de amanha|noite|tarde|manha|madrugada|fim de semana|proximos dias|esta semana)\b.*\b(?:chuva|chover|temperatura|graus|vento|ventar|clima|tempo)\b",
+        r"\b(?:chuva|chover|temperatura|graus|vento|ventar|clima|tempo)\b.*\b(?:hoje|amanha|depois de amanha|noite|tarde|manha|madrugada|fim de semana|proximos dias|esta semana)\b",
+    ]
+
+    return any(re.search(pat, text) for pat in data_query_patterns)
 
 
 def is_clothing_advice_question(message: str) -> bool:
@@ -471,6 +674,7 @@ def detect_weather_topics(message: str) -> list[str]:
         or is_greeting(message)
         or is_clothing_advice_question(message)
         or is_unsupported_historical_query(message)
+        or not is_weather_data_or_forecast_query(message)
     ):
         return []
 
@@ -560,6 +764,7 @@ def detect_weather_topics(message: str) -> list[str]:
             r"\bcomo esta o tempo\b",
             r"\bcondicoes do tempo\b",
             r"\bcondicoes atuais\b",
+            r"\beventos meteorologicos\b",
         ]
         if any(re.search(pat, text) for pat in general_patterns):
             detected.append("general")
@@ -570,10 +775,13 @@ def detect_weather_topics(message: str) -> list[str]:
 def detect_chart_topics(message: str) -> list[str]:
     """
     Retorna quais gráficos devem ser oferecidos para a mensagem.
-    Regra obrigatória:
-    - NÃO exibe gráficos em perguntas conceituais, vagas, saudações, dúvidas de roupa,
-      limitações históricas ou sobre outras cidades.
-    - Exibe gráficos apenas quando o usuário tiver solicitado claramente informações de previsão/evolução meteorológica.
+    Regra obrigatória de exibição de gráficos:
+    - Quando o usuário fizer perguntas educativas ou conceituais sobre meteorologia, NÃO exiba gráficos.
+    - Exiba gráficos SOMENTE quando a pergunta estiver diretamente relacionada aos dados
+      meteorológicos de Sorocaba (temperaturas, volumes de chuva, velocidade do vento, previsões,
+      variações climáticas ou comparações entre períodos).
+    - A simples menção a uma variável meteorológica NÃO é motivo para exibir gráfico.
+    - Nunca exiba gráficos automaticamente em respostas explicativas, curiosidades ou definições.
     """
     if (
         is_absurd_question(message)
@@ -583,6 +791,7 @@ def detect_chart_topics(message: str) -> list[str]:
         or is_clothing_advice_question(message)
         or is_unsupported_historical_query(message)
         or mentions_another_city(message)
+        or not is_weather_data_or_forecast_query(message)
     ):
         return []
 
@@ -690,11 +899,13 @@ async def get_weather() -> dict[str, Any] | None:
 
 def weather_context(
     weather: dict[str, Any] | None,
+    message: str = "",
     is_vague: bool = False,
     is_greeting_mode: bool = False,
     is_unsupported_historical: bool = False,
+    is_conceptual: bool = False,
 ) -> str:
-    """Formata os dados meteorológicos reais de Sorocaba com rigor e clareza analítica."""
+    """Formata os dados meteorológicos reais de Sorocaba com rigor analítico, eventos e horários."""
     if is_vague:
         return (
             "DADOS METEOROLÓGICOS DE SOROCABA — SP:\n"
@@ -720,9 +931,67 @@ def weather_context(
             "NÃO tente adivinhar, inventar números ou dar respostas aproximadas como se fossem reais. NÃO apresente gráficos."
         )
 
-    if not weather:
+    if is_conceptual:
         return (
             "DADOS METEOROLÓGICOS DE SOROCABA — SP:\n"
+            "[ORIENTAÇÃO OBRIGATÓRIA — PERGUNTA CONCEITUAL / EDUCATIVA]: O usuário fez uma pergunta educativa ou conceitual sobre meteorologia "
+            "(como explicações sobre chuva, vento, temperatura, umidade, pressão atmosférica, frentes frias, fenômenos meteorológicos, curiosidades ou definições).\n"
+            "REGRA DE EXIBIÇÃO DE GRÁFICOS: NÃO exiba gráficos. Responda normalmente, explicando o assunto de maneira clara, didática e objetiva em 1 ou 2 frases.\n"
+            "NÃO despeje relatórios meteorológicos, dados locais ou previsões de Sorocaba para perguntas conceituais."
+        )
+
+    now = datetime.now(TIMEZONE)
+    today_str = now.strftime("%Y-%m-%d")
+    now_time = now.strftime("%H:%M")
+    now_hour = now.hour
+
+    weekdays_pt_full = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"]
+    current_weekday_full = weekdays_pt_full[now.weekday()]
+
+    if 0 <= now_hour < 6:
+        current_period_name = "madrugada"
+    elif 6 <= now_hour < 12:
+        current_period_name = "manhã"
+    elif 12 <= now_hour < 18:
+        current_period_name = "tarde"
+    else:
+        current_period_name = "noite"
+
+    # Mapeamento do calendário dos próximos 8 dias com base rigorosa no momento atual
+    calendar_lines = []
+    for offset in range(8):
+        dt_offset = now + timedelta(days=offset)
+        d_str = dt_offset.strftime("%d/%m")
+        wd_name = weekdays_pt_full[dt_offset.weekday()]
+        if offset == 0:
+            label_name = f"Hoje — {wd_name} ({d_str})"
+        elif offset == 1:
+            label_name = f"Amanhã — {wd_name} ({d_str})"
+        elif offset == 2:
+            label_name = f"Depois de amanhã — {wd_name} ({d_str})"
+        else:
+            label_name = f"Em {offset} dias — {wd_name} ({d_str})"
+        calendar_lines.append(f"  * {label_name}")
+
+    calendar_block = "\n".join(calendar_lines)
+
+    madrugada_warning = ""
+    if 0 <= now_hour < 6:
+        yesterday_dt = now - timedelta(days=1)
+        tomorrow_dt = now + timedelta(days=1)
+        madrugada_warning = (
+            f"\n[ALERTA DA MADRUGADA - {now_time}]: Estamos entre 00:00 e 05:59. A virada do dia civil JÁ OCORREU.\n"
+            f"- 'Hoje' é {current_weekday_full} ({now.strftime('%d/%m/%Y')}).\n"
+            f"- 'Ontem' foi {weekdays_pt_full[yesterday_dt.weekday()]} ({yesterday_dt.strftime('%d/%m')}).\n"
+            f"- 'Amanhã' será {weekdays_pt_full[tomorrow_dt.weekday()]} ({tomorrow_dt.strftime('%d/%m')}).\n"
+        )
+
+    if not weather:
+        return (
+            f"DADOS METEOROLÓGICOS DE SOROCABA — SP:\n"
+            f"• CALENDÁRIO TEMPORAL OFICIAL DE SOROCABA (Fuso: America/Sao_Paulo):\n"
+            f"  * Momento exato da consulta: {now_time} de {current_weekday_full}, {now.strftime('%d/%m/%Y')} (Período: {current_period_name})\n"
+            f"{calendar_block}\n{madrugada_warning}\n"
             "Aviso: Os sensores em tempo real e a API meteorológica local estão momentaneamente indisponíveis.\n"
             "Se o usuário perguntar sobre as condições imediatas em Sorocaba, informe com simpatia essa indisponibilidade técnica temporária. "
             "Responda a dúvidas gerais ou conceituais normalmente com base no seu conhecimento de especialista."
@@ -769,8 +1038,40 @@ def weather_context(
             f"  * Dia mais frio deste mês até agora: {coldest_month.get('day')} ({coldest_month.get('date')}) com mínima de {coldest_month.get('minTemp')}°C."
         )
 
+    # Eventos meteorológicos identificados para os próximos 7 dias
+    events = weather.get("events", [])
+    if events:
+        event_lines = []
+        for ev in events:
+            event_lines.append(
+                f"  * [{ev.get('category').upper()}] {ev.get('title')} — {ev.get('day')} ({ev.get('date')}): "
+                f"{ev.get('intensity')}. {ev.get('description')}"
+            )
+        events_block = "\n".join(event_lines)
+    else:
+        events_block = "  * Nenhum evento meteorológico extremo ou severo previsto para os próximos 7 dias em Sorocaba. As condições atmosféricas devem seguir dentro dos padrões normais da estação."
+
+    # Diagnóstico horário específico para deslocamento na UNIP Sorocaba
+    hourly_records = weather.get("hourly", [])
+    hourly_displacement_block = ""
+    if hourly_records and message:
+        time_window = resolve_requested_time_window(
+            message=message,
+            now=now,
+            forecast_days=weather.get("forecast", []),
+        )
+        if time_window:
+            hourly_displacement_block = "\n" + build_hourly_displacement_diagnostic(
+                hourly_records=hourly_records,
+                time_window=time_window,
+            )
+
     return (
         f"DADOS METEOROLÓGICOS REAIS DE SOROCABA — SP (Atualizado às {fetched_at} de {fetched_date}):\n"
+        f"• REFERÊNCIA GEOGRÁFICA DO CAMPUS UNIP SOROCABA: Latitude: -23.5015, Longitude: -47.4526 (Bairro Éden, Sorocaba - SP).\n\n"
+        f"• CALENDÁRIO TEMPORAL OFICIAL DE SOROCABA (Fuso: America/Sao_Paulo):\n"
+        f"  * Momento exato da consulta: {now_time} de {current_weekday_full}, {now.strftime('%d/%m/%Y')} (Período: {current_period_name})\n"
+        f"{calendar_block}\n{madrugada_warning}\n"
         f"• Condições Observadas Agora no Campus:\n"
         f"  * Temperatura do ar: {current_temp}°C\n"
         f"  * Sensação térmica: {apparent_temp}°C\n"
@@ -779,9 +1080,12 @@ def weather_context(
         f"  * Condição do céu: {condition}\n"
         f"  * Probabilidade de chuva hoje: {rain_prob}%\n"
         f"• Dicas e Recomendações de Vestimenta Atuais:\n"
-        f"  * {clothing_summary}\n"
+        f"  * {clothing_summary}\n\n"
+        f"• EVENTOS METEOROLÓGICOS IDENTIFICADOS PARA OS PRÓXIMOS 7 DIAS (SOROCABA):\n"
+        f"{events_block}\n"
+        f"{hourly_displacement_block}\n"
         f"• Previsão Diária Disponível para Sorocaba:\n"
-        f"{forecast_str}\n"
+        f"{forecast_str}\n\n"
         f"• Analítica e Comparações Meteorológicas ao Longo do Tempo:\n"
         f"  * Comparação Semanal (Semana Passada vs Esta Semana): {week_summary}\n"
         f"  * Tendência dos Próximos Dias: {trend_summary}\n"
@@ -796,6 +1100,7 @@ def build_messages(
     is_vague: bool = False,
     is_greeting_mode: bool = False,
     is_unsupported_historical: bool = False,
+    is_conceptual: bool = False,
 ) -> list[dict[str, str]]:
     """Monta a pilha de mensagens com instruções, dados meteorológicos e histórico."""
     messages: list[dict[str, str]] = [
@@ -807,9 +1112,11 @@ def build_messages(
             "role": "system",
             "content": weather_context(
                 weather=weather,
+                message=message,
                 is_vague=is_vague,
                 is_greeting_mode=is_greeting_mode,
                 is_unsupported_historical=is_unsupported_historical,
+                is_conceptual=is_conceptual,
             ),
         },
     ]
@@ -973,10 +1280,11 @@ async def api_chat(request: Request):
     incoming_history = validate_history(body.get("history"))
     history = incoming_history if incoming_history else conversation_memory.get(session_id, []).copy()
 
-    # 1. Avalia se a mensagem é saudação, vaga ou consulta histórica não suportada
+    # 1. Avalia se a mensagem é saudação, vaga, consulta histórica não suportada ou conceitual
     is_greet = is_greeting(message)
     is_vague = is_vague_or_incomplete_message(message)
     is_unsupported_hist = is_unsupported_historical_query(message)
+    is_conceptual = is_conceptual_or_explanatory_question(message)
 
     # 2. Identificação dos tópicos da pergunta para controle estrito de gráficos
     chart_topics = detect_chart_topics(message)
@@ -992,6 +1300,7 @@ async def api_chat(request: Request):
         is_vague=is_vague,
         is_greeting_mode=is_greet,
         is_unsupported_historical=is_unsupported_hist,
+        is_conceptual=is_conceptual,
     )
 
     try:
