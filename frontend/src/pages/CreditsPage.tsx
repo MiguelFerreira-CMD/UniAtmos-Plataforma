@@ -81,7 +81,7 @@ export function CreditsPage({
                   </p>
 
                   <div className="pt-2 border-t border-[#E2E1DF] flex items-center gap-1.5 flex-wrap">
-                    <span className="text-[#475569]">Fonte de dados:</span>
+                    <span className="text-[#475569]">Fonte de dados: Arduino e </span>
                     <a
                       className="inline-flex items-center gap-1 text-[#244FA3] hover:text-[#1D4086] underline font-semibold break-all"
                       href="https://open-meteo.com/"

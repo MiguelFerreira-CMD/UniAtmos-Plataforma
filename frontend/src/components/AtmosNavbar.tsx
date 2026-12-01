@@ -78,7 +78,7 @@ export function AtmosNavbar({
               title="Voltar ao início"
             >
               <img
-                src="/img/UniAtmos-Favicon.png"
+                src="/img/logoATMOS.png"
                 alt="Logo UniAtmos"
                 width="40"
                 height="40"
@@ -121,8 +121,8 @@ export function AtmosNavbar({
               onClick={() => handleNavigate("sobre")}
               className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
                 currentRoute === "sobre"
-                  ? "bg-[#EBF2FF] text-[#244FA3] font-bold border border-[#BFDBFE]"
-                  : "text-[#475569] hover:text-[#244FA3] hover:bg-[#F4F3F2]"
+                  ? "bg-[#EBF2FF] text-[#203a6d] font-bold border border-[#BFDBFE]"
+                  : "text-[#203a6d] hover:text-[#203a6d] hover:bg-[#F4F3F2]"
               }`}
             >
               Sobre
@@ -133,8 +133,8 @@ export function AtmosNavbar({
               onClick={() => handleNavigate("ajuda")}
               className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
                 currentRoute === "ajuda"
-                  ? "bg-[#EBF2FF] text-[#244FA3] font-bold border border-[#BFDBFE]"
-                  : "text-[#475569] hover:text-[#244FA3] hover:bg-[#F4F3F2]"
+                  ? "bg-[#EBF2FF] text-[#203a6d] font-bold border border-[#BFDBFE]"
+                  : "text-[#203a6d] hover:text-[#203a6d] hover:bg-[#F4F3F2]"
               }`}
             >
               Ajuda
@@ -145,8 +145,8 @@ export function AtmosNavbar({
               onClick={() => handleNavigate("creditos")}
               className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
                 currentRoute === "creditos"
-                  ? "bg-[#EBF2FF] text-[#244FA3] font-bold border border-[#BFDBFE]"
-                  : "text-[#475569] hover:text-[#244FA3] hover:bg-[#F4F3F2]"
+                  ? "bg-[#EBF2FF] text-[#203a6d] font-bold border border-[#BFDBFE]"
+                  : "text-[#203a6d] hover:text-[#203a6d] hover:bg-[#F4F3F2]"
               }`}
             >
               Créditos
@@ -207,8 +207,8 @@ export function AtmosNavbar({
                 onClick={() => handleNavigate("sobre")}
                 className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg justify-center cursor-pointer transition-colors ${
                   currentRoute === "sobre"
-                    ? "bg-[#EBF2FF] text-[#244FA3] font-bold border border-[#BFDBFE]"
-                    : "bg-[#F4F3F2] text-[#475569] hover:text-[#244FA3] hover:bg-[#EAE9E6]"
+                    ? "bg-[#EBF2FF] text-[#203a6d] font-bold border border-[#BFDBFE]"
+                    : "bg-[#F4F3F2] text-[#203a6d] hover:text-[#203a6d] hover:bg-[#EAE9E6]"
                 }`}
               >
                 <Info className="w-3.5 h-3.5" />
@@ -220,8 +220,8 @@ export function AtmosNavbar({
                 onClick={() => handleNavigate("ajuda")}
                 className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg justify-center cursor-pointer transition-colors ${
                   currentRoute === "ajuda"
-                    ? "bg-[#EBF2FF] text-[#244FA3] font-bold border border-[#BFDBFE]"
-                    : "bg-[#F4F3F2] text-[#475569] hover:text-[#244FA3] hover:bg-[#EAE9E6]"
+                    ? "bg-[#EBF2FF] text-[#203a6d] font-bold border border-[#BFDBFE]"
+                    : "bg-[#F4F3F2] text-[#203a6d] hover:text-[#203a6d] hover:bg-[#EAE9E6]"
                 }`}
               >
                 <HelpCircle className="w-3.5 h-3.5" />
@@ -233,8 +233,8 @@ export function AtmosNavbar({
                 onClick={() => handleNavigate("creditos")}
                 className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg justify-center cursor-pointer transition-colors ${
                   currentRoute === "creditos"
-                    ? "bg-[#EBF2FF] text-[#244FA3] font-bold border border-[#BFDBFE]"
-                    : "bg-[#F4F3F2] text-[#475569] hover:text-[#244FA3] hover:bg-[#EAE9E6]"
+                    ? "bg-[#EBF2FF] text-[#203a6d] font-bold border border-[#BFDBFE]"
+                    : "bg-[#F4F3F2] text-[#203a6d] hover:text-[#203a6d] hover:bg-[#EAE9E6]"
                 }`}
               >
                 <Award className="w-3.5 h-3.5" />

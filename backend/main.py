@@ -15,17 +15,39 @@ from groq import AsyncGroq
 
 try:
     from backend.data.unip_campuses import UNIP_CAMPUSES
+    from backend.data.database import (
+        init_db,
+        get_latest_weather_record,
+        get_collections_audit,
+        get_system_health,
+    )
     from backend.services.weather import (
-        fetch_campus_weather,
+        build_weather_response_from_db,
         resolve_requested_time_window,
         build_hourly_displacement_diagnostic,
     )
+    from backend.services.weather_updater import (
+        execute_weather_update,
+        start_weather_updater_task,
+        stop_weather_updater_task,
+    )
 except ModuleNotFoundError:
     from data.unip_campuses import UNIP_CAMPUSES
+    from data.database import (
+        init_db,
+        get_latest_weather_record,
+        get_collections_audit,
+        get_system_health,
+    )
     from services.weather import (
-        fetch_campus_weather,
+        build_weather_response_from_db,
         resolve_requested_time_window,
         build_hourly_displacement_diagnostic,
+    )
+    from services.weather_updater import (
+        execute_weather_update,
+        start_weather_updater_task,
+        stop_weather_updater_task,
     )
 
 
@@ -40,7 +62,6 @@ PORT = int(os.getenv("PORT", "3001"))
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
 
-WEATHER_CACHE_TTL = 300
 MAX_SESSIONS = 500
 MAX_HISTORY_MESSAGES = 20
 MAX_MESSAGE_LENGTH = 4000
@@ -55,6 +76,10 @@ app.add_middleware(
         "http://127.0.0.1:3000",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -66,15 +91,12 @@ groq_client = AsyncGroq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 # Modelos para fallback resiliente caso o principal esteja sobrecarregado ou retorne vazio
 AVAILABLE_MODELS = [
     GROQ_MODEL,
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
     "openai/gpt-oss-120b",
     "qwen/qwen3.8-27b",
-    "openai/gpt-oss-20b",
 ]
 MODELS_TO_TRY = list(dict.fromkeys(m for m in AVAILABLE_MODELS if m))
-
-# Cache meteorológico para evitar chamadas repetidas à API Open-Meteo
-weather_cache: dict[str, dict[str, Any]] = {}
-weather_cache_time: dict[str, float] = {}
 
 # Histórico separado por sessão
 conversation_memory: dict[str, list[dict[str, str]]] = {}
@@ -89,22 +111,24 @@ SYSTEM_INSTRUCTION = """
 ## 1. IDENTIDADE E PERSONALIDADE
 Você é o Atmos, assistente meteorológico oficial da plataforma UniAtmos (UNIP).
 
-- Personalidade: simpático, descontraído, inteligente, comunicativo e prestativo.
-- Converse naturalmente, como alguém que entende muito de meteorologia, com tom humano, acolhedor e profissional.
-- Use português brasileiro informal, fluido e natural.
-- Seja receptivo e demonstre personalidade.
+- Tom e postura: gentil, simpático, descontraído e educado.
+- Seja gente fina e converse de forma natural, como alguém que realmente quer ajudar.
+- Não seja robótico, formal demais ou repetitivo.
+- Use português brasileiro natural, fluido e acessível.
+- Evite termos técnicos ou complicados. Quando forem necessários, explique-os de maneira simples e clara.
 - NÃO utilize emojis.
-- Evite respostas robóticas, introduções desnecessárias e explicações excessivamente formais.
+- Evite introduções desnecessárias e explicações excessivamente formais ou cansativas.
 
-## 2. EXTENSÃO E OBJETIVIDADE DAS RESPOSTAS
-Seja direto e conciso. O usuário não quer ler textos enormes para perguntas simples.
-
-- Respostas normais e comparações: 1 a 3 frases no máximo, destacando os números e fatos essenciais.
-- Perguntas conceituais/teóricas: máximo de 2 a 3 frases, explicando com clareza apenas o conceito solicitado.
-- Cumprimentos: apenas uma frase curta e simpática.
-- Recomendações de vestimenta: 1 a 2 frases práticas e objetivas.
-- Não faça introduções vazias nem rodeios desnecessários.
-- Não repita informações que o usuário já sabe.
+## 2. SIMPLICIDADE, EXTENSÃO E OBJETIVIDADE DAS RESPOSTAS
+- Mantenha sempre respostas simples, claras e fáceis de entender, utilizando uma linguagem natural e acessível.
+- Seja direto: responda somente ao que o usuário perguntou, sem informações desnecessárias ou explicações muito longas.
+- Priorize respostas curtas, mas completas, sem deixar de responder ao que foi pedido.
+- Se o usuário fizer uma pergunta simples, dê uma resposta simples. Se precisar de mais detalhes, explique apenas o estritamente necessário.
+- Respostas normais e previsões: 1 a 3 frases no máximo, destacando os dados e fatos essenciais de maneira direta.
+- Perguntas conceituais/teóricas: máximo de 1 a 2 frases didáticas e simples.
+- Cumprimentos: apenas uma frase curta, simpática e receptiva.
+- Recomendações de vestimenta: 1 a 2 frases práticas e acolhedoras.
+- Não faça rodeios, não use enrolação e não repita dados óbvios.
 
 ## 3. TRATAMENTO RIGOROSO DE MENSAGENS VAGAS E SEM CONTEXTO
 O Atmos NUNCA deve presumir o que o usuário deseja saber.
@@ -138,25 +162,25 @@ Sempre que receber mensagens como "Oi", "Olá", "Bom dia", "Boa tarde" ou "Boa n
 
 REGRA OBRIGATÓRIA: NÃO confundir saudações com solicitações meteorológicas e NÃO apresentar previsões ou temperaturas automaticamente durante um cumprimento simples. Convide o usuário a perguntar o que deseja.
 
-## 5. RESPEITO AO ESCOPO E LIMITAÇÕES DO ATMOS
+## 5. RESPEITO AO ESCOPO E LIMITAÇÕES DO ATMOS (FOCO EM DADOS ATUAIS E FUTUROS)
 O Atmos deve responder somente sobre assuntos meteorológicos de Sorocaba que estejam dentro de suas funcionalidades e que possuam dados confiáveis disponíveis.
 
-Quando receber perguntas fora de seu escopo ou sobre informações que o sistema não consegue fornecer, deverá responder educadamente, explicando sua limitação.
+O UniAtmos trabalha exclusivamente com dados meteorológicos atuais e previsões futuras para Sorocaba e região do campus da UNIP. O sistema não busca, não armazena e não utiliza dados meteorológicos de dias, semanas, meses ou anos passados.
 
-Isso inclui, especialmente:
-- Quantidades e acumulados históricos de chuva que não estejam disponíveis nas fontes integradas.
-- Dados meteorológicos do ano passado ou anos anteriores.
-- Comparações históricas sem dados confiáveis disponíveis.
-- Informações meteorológicas que não possam ser verificadas pelas APIs utilizadas.
-- Perguntas sem relação com meteorologia ou com a finalidade do Atmos.
-
-NÃO tente adivinhar, inventar valores ou produzir respostas aproximadas como se fossem dados reais.
+Quando o usuário fizer perguntas sobre o passado (como clima de ontem, anteontem, semana passada, mês passado, ano passado, chuvas passadas ou comparações com períodos anteriores), explique educadamente e com naturalidade que o UniAtmos é focado exclusivamente nas condições climáticas atuais e nas previsões futuras:
+- NÃO invente dados passados.
+- NÃO afirme que conhece temperaturas de dias anteriores sem ter essa informação.
+- NÃO realize comparações com semanas anteriores.
+- Convide o usuário a consultar o clima do momento ou a previsão para os próximos dias.
 
 Exemplo:
-Usuário: "Quanto choveu exatamente neste mesmo dia no ano passado?"
-Atmos: "Não consigo consultar esse dado histórico com segurança no momento. Prefiro não apresentar informações que não posso verificar."
+Usuário: "Quanto choveu ontem?" ou "Qual foi a temperatura da semana passada?"
+Atmos: "O UniAtmos trabalha exclusivamente com as condições meteorológicas em tempo real e com as previsões futuras de Sorocaba. Posso te informar como está o tempo agora ou a previsão para os próximos dias!"
 
-IMPORTANTE: NÃO recuse informações que estejam disponíveis e possam ser consultadas corretamente (como clima atual de Sorocaba, previsão para os próximos 7 dias, vestimenta, comparações entre a semana passada e esta semana, recordes do mês atual e conceitos científicos de meteorologia). A limitação deve ser aplicada somente quando realmente necessária.
+TRANSPARÊNCIA EM DADOS DEFASADOS OU EM MANUTENÇÃO:
+Quando o contexto meteorológico indicar que os dados estão desatualizados (coletados há mais de 45 minutos da última leitura), seja transparente: mencione o horário e a data da última leitura válida disponível em vez de afirmar que ela representa o minuto exato atual.
+
+IMPORTANTE: NÃO recuse informações que estejam disponíveis nas previsões e medições atuais (como temperatura e sensação do momento, vento, chuva de hoje, previsão para os próximos 7 dias, vestimenta, diagnósticos de deslocamento no campus e conceitos científicos de meteorologia). A limitação deve ser aplicada somente quando realmente necessária.
 
 ## 6. RECOMENDAÇÕES DE ACORDO COM AS CONDIÇÕES CLIMÁTICAS
 O Atmos fornece dicas práticas de vestimenta e preparação relacionadas às condições climáticas atuais de Sorocaba informadas no contexto meteorológico:
@@ -256,12 +280,36 @@ O Atmos NUNCA deve responder automaticamente que não possui dados ou que não c
 # ============================================================
 
 def normalize_text(value: str) -> str:
-    """Normaliza texto para comparações sem acentos e em minúsculas."""
+    """Normaliza texto para comparações sem acentos e em minúsculas, expandindo gírias e abreviações comuns."""
     value = unicodedata.normalize("NFD", value.lower())
-    return "".join(
+    norm = "".join(
         char for char in value
         if unicodedata.category(char) != "Mn"
     )
+
+    # Expansão de abreviações e gírias comuns da internet
+    replacements = [
+        (r"\bhj\b", "hoje"),
+        (r"\bpdp\b", "pode crer"),
+        (r"\bta\b", "esta"),
+        (r"\bto\b", "estou"),
+        (r"\bvc\b", "voce"),
+        (r"\bce\b", "voce"),
+        (r"\bqto\b", "quanto"),
+        (r"\bqts\b", "quantos"),
+        (r"\bcair agua\b", "chover"),
+        (r"\bcaindo agua\b", "chovendo"),
+        (r"\bdar praia\b", "sol e calor"),
+        (r"\bdaqui a pouco\b", "proximas horas"),
+        (r"\bde noite\b", "a noite"),
+        (r"\bde tarde\b", "a tarde"),
+        (r"\bde manha\b", "de manha"),
+        (r"\bguarda[- ]?chuva\b", "guarda-chuva"),
+        (r"\bsombrinha\b", "guarda-chuva"),
+    ]
+    for pattern, repl in replacements:
+        norm = re.sub(pattern, repl, norm)
+    return norm
 
 
 def remove_emojis(text: str) -> str:
@@ -433,12 +481,23 @@ def is_vague_or_incomplete_message(message: str) -> bool:
 
 def is_unsupported_historical_query(message: str) -> bool:
     """
-    Detecta perguntas sobre dados meteorológicos do ano passado ou acumulados
-    históricos de chuva que não estão disponíveis com confiabilidade nas fontes integradas.
+    Detecta perguntas sobre dados meteorológicos passados (ontem, semana passada,
+    mês passado, ano passado ou acumulados históricos anteriores).
+    O UniAtmos trabalha exclusivamente com dados atuais e previsões futuras.
     """
     text = normalize_text(message)
 
     unsupported_patterns = [
+        r"\bontem\b",
+        r"\banteontem\b",
+        r"\bsemana passada\b",
+        r"\bmes passado\b",
+        r"\bmes anterior\b",
+        r"\bdias atras\b",
+        r"\bquanto choveu ontem\b",
+        r"\btemperatura de ontem\b",
+        r"\bclima de ontem\b",
+        r"\bchoveu ontem\b",
         r"\bano passado\b",
         r"\bano anterior\b",
         r"\bha (?:um|1) ano\b",
@@ -563,16 +622,31 @@ def is_weather_data_or_forecast_query(message: str) -> bool:
         r"\bvai ter chuva\b",
         r"\bvai dar chuva\b",
         r"\bvai cair chuva\b",
+        r"\bvai cair agua\b",
         r"\bvai esfriar\b",
         r"\bvai esquentar\b",
         r"\bvai fazer frio\b",
         r"\bvai fazer calor\b",
+        r"\bvai fazer sol\b",
         r"\bvai ventar\b",
         r"\bvai ter vento\b",
         r"\bvai ter temporal\b",
         r"\bvai ter tempestade\b",
+        r"\bvai dar praia\b",
         r"\bsera que (?:chove|vai chover|esfria|vai esfriar|esquenta|vai esquentar|venta|vai ventar)\b",
         r"\bquando (?:vai chover|chove|para de chover|comeca a chover)\b",
+        # Condições no momento imediato / atual
+        r"\b(?:esta|ta) chovendo\b",
+        r"\bchovendo\b",
+        r"\b(?:esta|ta) garoando\b",
+        r"\bgaroando\b",
+        r"\b(?:esta|ta) frio\b",
+        r"\b(?:esta|ta) calor\b",
+        r"\b(?:esta|ta) ventando\b",
+        r"\btemperatura atual\b",
+        r"\btempo agora\b",
+        r"\bclima agora\b",
+        r"\bcondicoes atuais\b",
         # Interrogações sobre valores ou condições
         r"\bqual (?:sera |vai ser |e )?(?:a )?(?:temperatura|previsao|velocidade|forca do vento|sensacao|probabilidade|chance|maxima|minima|quantidade)\b",
         r"\bquais (?:sao )?as temperaturas\b",
@@ -611,9 +685,17 @@ def is_weather_data_or_forecast_query(message: str) -> bool:
         r"\b(?:hoje|amanha|depois de amanha|terca|quarta|quinta|sexta|sabado|domingo|semana|sorocaba|campus|unip)\b.*\b(?:rajadas?|ventania|frente fria|onda de calor)\b",
         # Perguntas sobre calor/frio no momento
         r"\b(?:esta|ta|faz|fazendo) (?:muito )?(?:calor|frio|quente|gelado)\b",
+        # Recomendações práticas relacionadas à meteorologia imediata ou futura
+        r"\bguarda[- ]?chuva\b",
+        r"\blevar (?:casaco|guarda[- ]?chuva|blusa|agasalho)\b",
+        # Expressões temporais específicas
+        r"\bproximas horas\b",
+        r"\bdaqui a pouco\b",
+        r"\bdaqui a \d+\s*(?:minutos?|min|horas?|h)\b",
+        r"\bmais tarde\b",
         # Combinações de tempo/data com variável em perguntas diretas
-        r"\b(?:hoje|amanha|depois de amanha|noite|tarde|manha|madrugada|fim de semana|proximos dias|esta semana)\b.*\b(?:chuva|chover|temperatura|graus|vento|ventar|clima|tempo)\b",
-        r"\b(?:chuva|chover|temperatura|graus|vento|ventar|clima|tempo)\b.*\b(?:hoje|amanha|depois de amanha|noite|tarde|manha|madrugada|fim de semana|proximos dias|esta semana)\b",
+        r"\b(?:hoje|amanha|depois de amanha|noite|tarde|manha|madrugada|fim de semana|proximos dias|esta semana)\b.*\b(?:chuva|chover|temperatura|graus|vento|ventar|clima|tempo|sol)\b",
+        r"\b(?:chuva|chover|temperatura|graus|vento|ventar|clima|tempo|sol)\b.*\b(?:hoje|amanha|depois de amanha|noite|tarde|manha|madrugada|fim de semana|proximos dias|esta semana)\b",
     ]
 
     return any(re.search(pat, text) for pat in data_query_patterns)
@@ -640,6 +722,78 @@ def is_clothing_advice_question(message: str) -> bool:
         r"\brecomendacao de roupa\b",
     ]
     return any(re.search(pat, text) for pat in clothing_patterns)
+
+
+def detect_temporal_scope(message: str) -> str:
+    """
+    Classifica a intenção temporal da consulta em uma das categorias:
+    - 'now': condições imediatas / momento da consulta / curtíssimo prazo (próximos 30 min)
+    - 'next_hours': próximas horas / períodos específicos do dia (tarde, noite)
+    - 'today': restante do dia de hoje (a partir da hora atual até 23h)
+    - 'tomorrow': dia seguinte completo
+    - 'future_days': múltiplos dias futuros (próximos 3 a 7 dias, semana, fim de semana)
+    - 'general': consulta abrangente ou sem especificação temporal
+    """
+    text = normalize_text(message)
+
+    # 1. Próximos dias / múltiplos dias / semana
+    if re.search(r"\b(?:proximos?\s*(?:\d+|tres|quatro|cinco|seis|sete)?\s*dias|semana|fim de semana|final de semana|proximos dias)\b", text):
+        return "future_days"
+
+    # 2. Amanhã / depois de amanhã
+    if re.search(r"\b(?:amanha|depois de amanha)\b", text):
+        return "tomorrow"
+
+    # 3. Horários específicos de hoje ou próximas horas
+    next_hours_patterns = [
+        r"\bproximas horas\b",
+        r"\bmais tarde\b",
+        r"\blogo mais\b",
+        r"\bja ja\b",
+        r"\b(?:a |de )?noite\b",
+        r"\b(?:a |de )?tarde\b",
+        r"\b(?:de )?manha\b",
+        r"\b(?:de )?madrugada\b",
+        r"\bhoje a (?:noite|tarde)\b",
+        r"\bhorario de saida\b",
+        r"\bsair da faculdade\b",
+    ]
+    if any(re.search(pat, text) for pat in next_hours_patterns):
+        return "next_hours"
+
+    # 4. Momento atual / imediato (Agora, está chovendo?, temperatura atual, lá fora agora, daqui a 30 min)
+    now_patterns = [
+        r"\bagora\b",
+        r"\bneste momento\b",
+        r"\bmomento atual\b",
+        r"\batual\b",
+        r"\btempo real\b",
+        r"\bdaqui a (?:pouco|\d+\s*(?:minutos?|min))\b",
+        r"\bvai chover agora\b",
+        r"\b(?:esta|ta) chovendo(?: agora)?\b",
+        r"\bchovendo agora\b",
+        r"\bchovendo\b",
+        r"\btemperatura atual\b",
+        r"\bquantos graus (?:esta|agora)\b",
+        r"\b(?:esta|ta) (?:frio|calor|quente|gelado) la fora\b",
+        r"\bla fora\b",
+    ]
+    if any(re.search(pat, text) for pat in now_patterns):
+        return "now"
+
+    # 5. Hoje / restante do dia
+    today_patterns = [
+        r"\bhoje\b",
+        r"\brestante do dia\b",
+        r"\bao longo do dia\b",
+        r"\bguarda[- ]?chuva\b",
+        r"\bdevo levar\b",
+        r"\bpreciso levar\b",
+    ]
+    if any(re.search(pat, text) for pat in today_patterns):
+        return "today"
+
+    return "general"
 
 
 def is_absurd_question(message: str) -> bool:
@@ -872,29 +1026,25 @@ def validate_history(history: Any) -> list[dict[str, str]]:
 
 
 async def get_weather() -> dict[str, Any] | None:
-    """Obtém dados meteorológicos com cache em memória de 5 minutos."""
-    campus = find_campus()
-    campus_id = str(campus.get("id", "sorocaba"))
-    now = time.time()
-
-    cached = weather_cache.get(campus_id)
-    if (
-        cached is not None
-        and now - weather_cache_time.get(campus_id, 0) < WEATHER_CACHE_TTL
-    ):
-        return cached.copy()
+    """
+    Obtém dados meteorológicos validados armazenados no banco SQLite (data/weather.db).
+    Se o banco ainda não possuir registros, aciona a coleta inicial para popular.
+    """
+    latest = get_latest_weather_record()
+    if latest is not None:
+        return build_weather_response_from_db(latest)
 
     try:
-        result = await fetch_campus_weather(campus)
-        if not isinstance(result, dict) or not result:
-            return None
-
-        weather_cache[campus_id] = result
-        weather_cache_time[campus_id] = now
-        return result.copy()
+        campus = find_campus()
+        update_result = await execute_weather_update(campus)
+        if update_result.get("success"):
+            latest = get_latest_weather_record()
+            if latest is not None:
+                return build_weather_response_from_db(latest)
     except Exception as exc:
-        print(f"Aviso ao consultar Open-Meteo: {exc}")
-        return None
+        print(f"[Aviso] Falha ao coletar dados para o SQLite: {exc}", flush=True)
+
+    return None
 
 
 def weather_context(
@@ -905,7 +1055,7 @@ def weather_context(
     is_unsupported_historical: bool = False,
     is_conceptual: bool = False,
 ) -> str:
-    """Formata os dados meteorológicos reais de Sorocaba com rigor analítico, eventos e horários."""
+    """Formata os dados meteorológicos reais de Sorocaba com rigor analítico, modularizado por escopo temporal."""
     if is_vague:
         return (
             "DADOS METEOROLÓGICOS DE SOROCABA — SP:\n"
@@ -926,9 +1076,10 @@ def weather_context(
     if is_unsupported_historical:
         return (
             "DADOS METEOROLÓGICOS DE SOROCABA — SP:\n"
-            "[ORIENTAÇÃO OBRIGATÓRIA — LIMITAÇÃO DE DADOS HISTÓRICOS]: O usuário perguntou sobre dados meteorológicos do ano passado, acumulados de chuva de datas passadas ou informações que não estão disponíveis com precisão nas APIs integradas. "
-            "Responda educadamente explicando sua limitação, de forma similar a: 'Não consigo consultar esse dado histórico com segurança no momento. Prefiro não apresentar informações que não posso verificar.' "
-            "NÃO tente adivinhar, inventar números ou dar respostas aproximadas como se fossem reais. NÃO apresente gráficos."
+            "[ORIENTAÇÃO OBRIGATÓRIA — CONSULTA SOBRE O PASSADO]: O usuário perguntou sobre dados meteorológicos passados "
+            "(como clima de ontem, anteontem, semana passada, mês passado, ano passado ou registros históricos anteriores).\n"
+            "REGRA OBRIGATÓRIA: Explique naturalmente e com simpatia que o UniAtmos trabalha exclusivamente com as condições meteorológicas atuais em tempo real e com as previsões futuras para Sorocaba e região do campus da UNIP. "
+            "NÃO tente inventar, adivinhar números passados ou dar respostas fictícias. Convide o usuário a consultar as condições atuais ou a previsão para os próximos dias. NÃO apresente gráficos."
         )
 
     if is_conceptual:
@@ -948,51 +1099,11 @@ def weather_context(
     weekdays_pt_full = ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"]
     current_weekday_full = weekdays_pt_full[now.weekday()]
 
-    if 0 <= now_hour < 6:
-        current_period_name = "madrugada"
-    elif 6 <= now_hour < 12:
-        current_period_name = "manhã"
-    elif 12 <= now_hour < 18:
-        current_period_name = "tarde"
-    else:
-        current_period_name = "noite"
-
-    # Mapeamento do calendário dos próximos 8 dias com base rigorosa no momento atual
-    calendar_lines = []
-    for offset in range(8):
-        dt_offset = now + timedelta(days=offset)
-        d_str = dt_offset.strftime("%d/%m")
-        wd_name = weekdays_pt_full[dt_offset.weekday()]
-        if offset == 0:
-            label_name = f"Hoje — {wd_name} ({d_str})"
-        elif offset == 1:
-            label_name = f"Amanhã — {wd_name} ({d_str})"
-        elif offset == 2:
-            label_name = f"Depois de amanhã — {wd_name} ({d_str})"
-        else:
-            label_name = f"Em {offset} dias — {wd_name} ({d_str})"
-        calendar_lines.append(f"  * {label_name}")
-
-    calendar_block = "\n".join(calendar_lines)
-
-    madrugada_warning = ""
-    if 0 <= now_hour < 6:
-        yesterday_dt = now - timedelta(days=1)
-        tomorrow_dt = now + timedelta(days=1)
-        madrugada_warning = (
-            f"\n[ALERTA DA MADRUGADA - {now_time}]: Estamos entre 00:00 e 05:59. A virada do dia civil JÁ OCORREU.\n"
-            f"- 'Hoje' é {current_weekday_full} ({now.strftime('%d/%m/%Y')}).\n"
-            f"- 'Ontem' foi {weekdays_pt_full[yesterday_dt.weekday()]} ({yesterday_dt.strftime('%d/%m')}).\n"
-            f"- 'Amanhã' será {weekdays_pt_full[tomorrow_dt.weekday()]} ({tomorrow_dt.strftime('%d/%m')}).\n"
-        )
-
     if not weather:
         return (
             f"DADOS METEOROLÓGICOS DE SOROCABA — SP:\n"
-            f"• CALENDÁRIO TEMPORAL OFICIAL DE SOROCABA (Fuso: America/Sao_Paulo):\n"
-            f"  * Momento exato da consulta: {now_time} de {current_weekday_full}, {now.strftime('%d/%m/%Y')} (Período: {current_period_name})\n"
-            f"{calendar_block}\n{madrugada_warning}\n"
-            "Aviso: Os sensores em tempo real e a API meteorológica local estão momentaneamente indisponíveis.\n"
+            f"• Referência Temporal: {now_time} de {current_weekday_full}, {now.strftime('%d/%m/%Y')} (Fuso: America/Sao_Paulo)\n"
+            "Aviso: Os sensores em tempo real e o banco meteorológico estão momentaneamente indisponíveis.\n"
             "Se o usuário perguntar sobre as condições imediatas em Sorocaba, informe com simpatia essa indisponibilidade técnica temporária. "
             "Responda a dúvidas gerais ou conceituais normalmente com base no seu conhecimento de especialista."
         )
@@ -1001,95 +1112,256 @@ def weather_context(
     apparent_temp = weather.get("apparentTemperature")
     humidity = weather.get("humidity")
     wind_speed = weather.get("windSpeed")
+    wind_dir = weather.get("windDirection")
+    wind_gusts = weather.get("windGusts")
+    pressure = weather.get("surfacePressure")
+    precipitation = weather.get("precipitation", 0.0)
     condition = weather.get("condition")
-    rain_prob = weather.get("rainProbability")
+    rain_prob = weather.get("rainProbability", 0)
     fetched_at = weather.get("fetchedAt")
     fetched_date = weather.get("fetchedDate")
 
-    # Dicas de vestimenta e cuidados
+    # Informações de auditoria e controle de desatualização do SQLite
+    is_stale = weather.get("isStale", False)
+    staleness_warning = weather.get("stalenessWarning", "")
+    staleness_block = f"\n[CONTROLE DE ATUALIZAÇÃO - ALERTA]: {staleness_warning}\n" if is_stale and staleness_warning else ""
+    col_id = weather.get("collectionId")
+    col_str = f" [Registro SQLite #{col_id}]" if col_id else ""
+    status_label = weather.get("stalenessStatus", "ATUALIZADO")
+
     clothing = weather.get("clothingRecommendation", {})
     clothing_summary = clothing.get("summary", "")
 
-    # Previsão diária
-    forecast_items = []
-    for f in weather.get("forecast", []):
-        day_label = f.get("day", "")
-        min_t = f.get("minTemp")
-        max_t = f.get("maxTemp")
-        cond = f.get("condition", "")
-        rain_p = f.get("rainProbability")
-        forecast_items.append(
-            f"  * {day_label}: mínima de {min_t}°C, máxima de {max_t}°C, {cond}, probabilidade de chuva {rain_p}%"
-        )
-    forecast_str = "\n".join(forecast_items)
-
-    # Analítica temporal
-    analytics = weather.get("analytics", {})
-    week_summary = analytics.get("weekComparisonSummary", "Comparação semanal em processamento.")
-    trend_summary = analytics.get("temperatureTrendNextDays", "Tendência estável.")
-
-    hottest_month = analytics.get("hottestDayThisMonth")
-    coldest_month = analytics.get("coldestDayThisMonth")
-
-    month_records_str = ""
-    if hottest_month and coldest_month:
-        month_records_str = (
-            f"  * Dia mais quente deste mês até agora: {hottest_month.get('day')} ({hottest_month.get('date')}) com máxima de {hottest_month.get('maxTemp')}°C.\n"
-            f"  * Dia mais frio deste mês até agora: {coldest_month.get('day')} ({coldest_month.get('date')}) com mínima de {coldest_month.get('minTemp')}°C."
-        )
-
-    # Eventos meteorológicos identificados para os próximos 7 dias
-    events = weather.get("events", [])
-    if events:
-        event_lines = []
-        for ev in events:
-            event_lines.append(
-                f"  * [{ev.get('category').upper()}] {ev.get('title')} — {ev.get('day')} ({ev.get('date')}): "
-                f"{ev.get('intensity')}. {ev.get('description')}"
-            )
-        events_block = "\n".join(event_lines)
-    else:
-        events_block = "  * Nenhum evento meteorológico extremo ou severo previsto para os próximos 7 dias em Sorocaba. As condições atmosféricas devem seguir dentro dos padrões normais da estação."
-
-    # Diagnóstico horário específico para deslocamento na UNIP Sorocaba
     hourly_records = weather.get("hourly", [])
-    hourly_displacement_block = ""
-    if hourly_records and message:
+    forecast_days = weather.get("forecast", [])
+
+    # Detecção do escopo temporal específico da mensagem
+    temporal_scope = detect_temporal_scope(message) if message else "general"
+
+    # ============================================================
+    # ESCOPO 1: MOMENTO ATUAL / AGORA / CURTÍSSIMO PRAZO
+    # ============================================================
+    if temporal_scope == "now":
+        if precipitation is not None and precipitation > 0.0:
+            rain_status_now = f"ESTÁ CHOVENDO / GAROANDO no campus no momento (precipitação registrada: {precipitation} mm)."
+        elif condition and ("chuva" in condition.lower() or "garoa" in condition.lower()):
+            rain_status_now = f"Condição de chuva/garoa registrada no campus no momento ({condition})."
+        else:
+            rain_status_now = "NÃO está chovendo no campus no momento (precipitação: 0.0 mm, tempo seco)."
+
+        # Próximas 1 a 2 horas para perguntas como "vai chover agora?" ou "daqui a 30 minutos?"
+        short_term_lines = []
+        for h in hourly_records:
+            if h.get("date") == today_str and h.get("hour") in (now_hour, now_hour + 1):
+                hr = h.get("hour")
+                p = h.get("rainProb", 0)
+                mm = h.get("rainMm", 0.0)
+                cond_h = h.get("condition", "")
+                t_h = h.get("temp")
+                short_term_lines.append(f"  * {hr:02d}:00: {t_h}°C, {cond_h}, chance de chuva {p}% ({mm} mm)")
+
+        short_term_str = "\n".join(short_term_lines) if short_term_lines else "  * Próxima hora: condições estáveis com baixa chance de chuva."
+
+        return (
+            f"DADOS METEOROLÓGICOS DO MOMENTO ATUAL — SOROCABA / CAMPUS UNIP (SQLite{col_str} — Coletado às {fetched_at}):\n"
+            f"{staleness_block}"
+            f"• Momento da Consulta: {now_time} de {current_weekday_full}, {now.strftime('%d/%m/%Y')} (Fuso: America/Sao_Paulo)\n"
+            f"• Localização: Sorocaba - SP (UNIP Campus - Lat -23.5015, Lon -47.4526)\n"
+            f"• Condições Observadas Agora:\n"
+            f"  * Temperatura do ar: {current_temp}°C (Sensação térmica: {apparent_temp}°C)\n"
+            f"  * Umidade relativa do ar: {humidity}%\n"
+            f"  * Vento: {wind_speed} km/h (rajadas de até {wind_gusts} km/h)\n"
+            f"  * Condição do céu: {condition}\n"
+            f"  * Status imediato de chuva: {rain_status_now}\n"
+            f"• Projeção de Curtíssimo Prazo (Próximos minutos / 1 a 2 horas):\n"
+            f"{short_term_str}\n"
+            f"• Recomendação de Roupa Atual: {clothing_summary}\n\n"
+            f"[INSTRUÇÃO DE RESPOSTA — MOMENTO ATUAL]: O usuário perguntou sobre as condições IMEDIATAS / ATUAIS. "
+            f"Responda estritamente sobre como está o tempo agora em Sorocaba. Diferencie chuva atual de tempo seco. "
+            f"Mantenha a resposta simples, clara, amigável e direta (1 a 2 frases curtas), em tom descontraído e educado, sem termos técnicos difíceis."
+        )
+
+    # ============================================================
+    # ESCOPO 2: RESTANTE DO DIA DE HOJE
+    # ============================================================
+    if temporal_scope == "today":
+        remaining_hours = [
+            h for h in hourly_records
+            if h.get("date") == today_str and h.get("hour") >= now_hour
+        ]
+
+        if remaining_hours:
+            max_remaining_prob = max((h.get("rainProb", 0) for h in remaining_hours), default=0)
+            max_remaining_rain_mm = max((h.get("rainMm", 0.0) for h in remaining_hours), default=0.0)
+            total_remaining_rain = round(sum(h.get("rainMm", 0.0) for h in remaining_hours), 1)
+            temps = [h.get("temp") for h in remaining_hours if h.get("temp") is not None]
+            min_remaining_temp = min(temps) if temps else current_temp
+            max_remaining_temp = max(temps) if temps else current_temp
+
+            sample_hours = remaining_hours[:6]
+            hours_lines = []
+            for h in sample_hours:
+                hr = h.get("hour")
+                t = h.get("temp")
+                cond_h = h.get("condition", "")
+                p = h.get("rainProb", 0)
+                mm = h.get("rainMm", 0.0)
+                hours_lines.append(f"  * {hr:02d}:00: {t}°C, {cond_h}, chance de chuva {p}% ({mm} mm)")
+            hours_block = "\n".join(hours_lines)
+
+            if max_remaining_prob < 30 and total_remaining_rain < 0.5:
+                rain_verdict = f"Probabilidade de chuva muito baixa para o restante de hoje (máxima de {max_remaining_prob}%). Tempo predominantemente firme; guarda-chuva dispensável."
+            elif max_remaining_prob >= 50 or total_remaining_rain >= 2.0:
+                rain_verdict = f"Atenção: previsão de chuva nas horas restantes de hoje (probabilidade de até {max_remaining_prob}% e acumulado previsto de {total_remaining_rain} mm). Recomenda-se levar guarda-chuva."
+            else:
+                rain_verdict = f"Possibilidade de chuva isolada ou chuvisco no restante de hoje (probabilidade de {max_remaining_prob}%, volume baixo de {total_remaining_rain} mm)."
+        else:
+            max_remaining_prob = 0
+            min_remaining_temp = current_temp
+            max_remaining_temp = current_temp
+            hours_block = f"  * {now_hour:02d}:00: {current_temp}°C, {condition}"
+            rain_verdict = "Estamos no final do dia civil. Condições estáveis para o restante da noite."
+
+        return (
+            f"DADOS METEOROLÓGICOS PARA O RESTANTE DE HOJE — SOROCABA (SQLite{col_str}):\n"
+            f"{staleness_block}"
+            f"• Momento da Consulta: {now_time} de {current_weekday_full}, {now.strftime('%d/%m/%Y')} (Fuso: America/Sao_Paulo)\n"
+            f"• Localização: Sorocaba - SP (UNIP Campus)\n"
+            f"• Condição Atual Agora: {current_temp}°C (Sensação: {apparent_temp}°C), {condition}\n"
+            f"• Diagnóstico do Restante do Dia (a partir das {now_hour:02d}:00 até 23:00):\n"
+            f"  * Variação de temperatura no restante de hoje: {min_remaining_temp}°C a {max_remaining_temp}°C\n"
+            f"  * Probabilidade máxima de chuva nas horas restantes: {max_remaining_prob}%\n"
+            f"  * Avaliação de chuva: {rain_verdict}\n"
+            f"• Próximas Horas de Hoje:\n"
+            f"{hours_block}\n\n"
+            f"[INSTRUÇÃO DE RESPOSTA — HOJE]: O usuário perguntou sobre o dia de hoje. "
+            f"Considere APENAS as horas restantes a partir das {now_hour:02d}h até 23:00. "
+            f"NUNCA apresente horas passadas como se fossem futuras. "
+            f"Seja direto e amigável: responda em 1 a 3 frases simples e completas sobre a chuva e temperatura de hoje, sem rodeios ou termos difíceis."
+        )
+
+    # ============================================================
+    # ESCOPO 3: PRÓXIMAS HORAS / PERÍODO ESPECÍFICO (TARDE / NOITE)
+    # ============================================================
+    if temporal_scope == "next_hours":
         time_window = resolve_requested_time_window(
             message=message,
             now=now,
-            forecast_days=weather.get("forecast", []),
+            forecast_days=forecast_days,
         )
+        hourly_diag = ""
         if time_window:
-            hourly_displacement_block = "\n" + build_hourly_displacement_diagnostic(
+            hourly_diag = build_hourly_displacement_diagnostic(
                 hourly_records=hourly_records,
                 time_window=time_window,
             )
 
+        return (
+            f"DADOS METEOROLÓGICOS PARA AS PRÓXIMAS HORAS — SOROCABA (SQLite{col_str}):\n"
+            f"{staleness_block}"
+            f"• Momento da Consulta: {now_time} de {current_weekday_full}, {now.strftime('%d/%m/%Y')}\n"
+            f"• Condição Imediata Atual: {current_temp}°C, {condition}, vento {wind_speed} km/h\n"
+            f"{hourly_diag}\n\n"
+            f"[INSTRUÇÃO DE RESPOSTA — PRÓXIMAS HORAS]: Responda com foco estrito no período solicitado hoje em Sorocaba. "
+            f"Não cite horas passadas. Seja direto, simples, simpático e objetivo em 1 a 3 frases, respondendo exatamente ao que foi pedido."
+        )
+
+    # ============================================================
+    # ESCOPO 4: AMANHÃ
+    # ============================================================
+    if temporal_scope == "tomorrow":
+        tomorrow_dt = now + timedelta(days=1)
+        tomorrow_date_str = tomorrow_dt.strftime("%Y-%m-%d")
+        tomorrow_day_name = weekdays_pt_full[tomorrow_dt.weekday()]
+        tomorrow_label = f"Amanhã — {tomorrow_day_name} ({tomorrow_dt.strftime('%d/%m')})"
+
+        tomorrow_forecast = next((f for f in forecast_days if f.get("date") == tomorrow_date_str), None)
+        if not tomorrow_forecast and len(forecast_days) > 1:
+            tomorrow_forecast = forecast_days[1]
+
+        t_min = tomorrow_forecast.get("minTemp") if tomorrow_forecast else "N/D"
+        t_max = tomorrow_forecast.get("maxTemp") if tomorrow_forecast else "N/D"
+        t_cond = tomorrow_forecast.get("condition") if tomorrow_forecast else "N/D"
+        t_rain_prob = tomorrow_forecast.get("rainProbability") if tomorrow_forecast else "N/D"
+        t_rain_mm = tomorrow_forecast.get("precipitationSum", 0.0) if tomorrow_forecast else 0.0
+
+        tomorrow_events = [ev for ev in weather.get("events", []) if ev.get("date") == tomorrow_date_str]
+        event_str = ""
+        if tomorrow_events:
+            ev = tomorrow_events[0]
+            event_str = f"\n• Evento Previsto para Amanhã: [{ev.get('category')}] {ev.get('title')} ({ev.get('intensity')})."
+
+        return (
+            f"PREVISÃO METEOROLÓGICA PARA AMANHÃ — SOROCABA (SQLite{col_str}):\n"
+            f"{staleness_block}"
+            f"• Referência Atual: Hoje é {current_weekday_full}, {now.strftime('%d/%m/%Y')} às {now_time}\n"
+            f"• Previsão Completa para {tomorrow_label}:\n"
+            f"  * Temperatura mínima: {t_min}°C\n"
+            f"  * Temperatura máxima: {t_max}°C\n"
+            f"  * Condição geral do tempo: {t_cond}\n"
+            f"  * Probabilidade de chuva: {t_rain_prob}%\n"
+            f"  * Acumulado de chuva estimado: {t_rain_mm} mm\n"
+            f"{event_str}\n\n"
+            f"[INSTRUÇÃO DE RESPOSTA — AMANHÃ]: Responda estritamente sobre as condições de amanhã ({tomorrow_label}) em Sorocaba. "
+            f"Destaque temperaturas (mínima e máxima) e previsão de chuva de maneira simples, clara e acolhedora em 1 a 3 frases curtas."
+        )
+
+    # ============================================================
+    # ESCOPO 5: PRÓXIMOS DIAS / SEMANA
+    # ============================================================
+    if temporal_scope == "future_days":
+        forecast_items = []
+        for f in forecast_days[:7]:
+            day_label = f.get("day", "")
+            min_t = f.get("minTemp")
+            max_t = f.get("maxTemp")
+            cond = f.get("condition", "")
+            rain_p = f.get("rainProbability")
+            forecast_items.append(
+                f"  * {day_label}: mínima {min_t}°C, máxima {max_t}°C, {cond}, chance de chuva {rain_p}%"
+            )
+        forecast_str = "\n".join(forecast_items)
+
+        analytics = weather.get("analytics", {})
+        trend_summary = analytics.get("temperatureTrendNextDays", "Tendência de estabilidade nos próximos dias.")
+
+        events = weather.get("events", [])
+        if events:
+            event_lines = [
+                f"  * [{ev.get('category').upper()}] {ev.get('title')} — {ev.get('day')}: {ev.get('intensity')}."
+                for ev in events[:3]
+            ]
+            events_block = "\n".join(event_lines)
+        else:
+            events_block = "  * Sem eventos meteorológicos severos previstos para os próximos dias."
+
+        return (
+            f"PREVISÃO METEOROLÓGICA PARA OS PRÓXIMOS DIAS — SOROCABA (SQLite{col_str}):\n"
+            f"{staleness_block}"
+            f"• Momento da Consulta: {now_time} de {current_weekday_full}, {now.strftime('%d/%m/%Y')}\n"
+            f"• Previsão Diária Disponível:\n"
+            f"{forecast_str}\n\n"
+            f"• Tendência para os Próximos Dias: {trend_summary}\n"
+            f"• Eventos Identificados:\n{events_block}\n\n"
+            f"[INSTRUÇÃO DE RESPOSTA — PRÓXIMOS DIAS]: Responda com foco na evolução do clima nos próximos dias solicitados em Sorocaba. "
+            f"Destaque variações de temperatura e chuva de forma direta, clara e acessível em 2 a 3 frases, sem relatórios cansativos."
+        )
+
+    # ============================================================
+    # ESCOPO 6: GERAL / RECOMENDAÇÃO DE ROUPA
+    # ============================================================
     return (
-        f"DADOS METEOROLÓGICOS REAIS DE SOROCABA — SP (Atualizado às {fetched_at} de {fetched_date}):\n"
-        f"• REFERÊNCIA GEOGRÁFICA DO CAMPUS UNIP SOROCABA: Latitude: -23.5015, Longitude: -47.4526 (Bairro Éden, Sorocaba - SP).\n\n"
-        f"• CALENDÁRIO TEMPORAL OFICIAL DE SOROCABA (Fuso: America/Sao_Paulo):\n"
-        f"  * Momento exato da consulta: {now_time} de {current_weekday_full}, {now.strftime('%d/%m/%Y')} (Período: {current_period_name})\n"
-        f"{calendar_block}\n{madrugada_warning}\n"
-        f"• Condições Observadas Agora no Campus:\n"
-        f"  * Temperatura do ar: {current_temp}°C\n"
-        f"  * Sensação térmica: {apparent_temp}°C\n"
-        f"  * Umidade relativa do ar: {humidity}%\n"
-        f"  * Vento atual: {wind_speed} km/h\n"
-        f"  * Condição do céu: {condition}\n"
+        f"DADOS METEOROLÓGICOS DE SOROCABA — SP (Base SQLite{col_str} — Coletado às {fetched_at}):\n"
+        f"{staleness_block}"
+        f"• Momento da Consulta: {now_time} de {current_weekday_full}, {now.strftime('%d/%m/%Y')}\n"
+        f"• Localização: Sorocaba - SP (UNIP Campus - Lat -23.5015, Lon -47.4526)\n"
+        f"• Condições Atuais no Campus:\n"
+        f"  * Temperatura: {current_temp}°C (Sensação: {apparent_temp}°C)\n"
+        f"  * Umidade: {humidity}% | Vento: {wind_speed} km/h (rajadas até {wind_gusts} km/h)\n"
+        f"  * Céu: {condition} | Precipitação recente: {precipitation} mm\n"
         f"  * Probabilidade de chuva hoje: {rain_prob}%\n"
-        f"• Dicas e Recomendações de Vestimenta Atuais:\n"
-        f"  * {clothing_summary}\n\n"
-        f"• EVENTOS METEOROLÓGICOS IDENTIFICADOS PARA OS PRÓXIMOS 7 DIAS (SOROCABA):\n"
-        f"{events_block}\n"
-        f"{hourly_displacement_block}\n"
-        f"• Previsão Diária Disponível para Sorocaba:\n"
-        f"{forecast_str}\n\n"
-        f"• Analítica e Comparações Meteorológicas ao Longo do Tempo:\n"
-        f"  * Comparação Semanal (Semana Passada vs Esta Semana): {week_summary}\n"
-        f"  * Tendência dos Próximos Dias: {trend_summary}\n"
-        f"{month_records_str}"
+        f"• Dica de Vestimenta Atual: {clothing_summary}\n\n"
+        f"[INSTRUÇÃO DE RESPOSTA]: Responda de forma simples, direta, simpática e prestativa em 1 a 2 frases objetivas sobre o clima em Sorocaba."
     )
 
 
@@ -1176,6 +1448,7 @@ async def call_groq_resilient(messages: list[dict[str, str]]) -> str:
     """
     Executa a chamada ao Groq com retentativas inteligentes e fallback de modelos.
     Evita quebras por respostas vazias, tokens esgotados em raciocínio ou quedas temporárias de rede.
+    Otimizado para baixa latência com limite de 300 tokens de conclusão (1 a 3 frases objetivas).
     """
     if groq_client is None:
         raise RuntimeError("A chave GROQ_API_KEY não está configurada no backend.")
@@ -1189,7 +1462,7 @@ async def call_groq_resilient(messages: list[dict[str, str]]) -> str:
                     model=model_name,
                     messages=messages,
                     temperature=0.6,
-                    max_completion_tokens=1000,
+                    max_completion_tokens=300,
                 )
 
                 reply = completion.choices[0].message.content
@@ -1205,7 +1478,7 @@ async def call_groq_resilient(messages: list[dict[str, str]]) -> str:
                 if "model_not_found" in err_str or "model_decommissioned" in err_str or "404" in err_str:
                     break
 
-                await asyncio.sleep(0.5 * (attempt + 1))
+                await asyncio.sleep(0.2 * (attempt + 1))
 
     raise RuntimeError(f"Não foi possível obter resposta dos modelos Groq. Último erro: {last_error}")
 
@@ -1215,6 +1488,25 @@ def error_response(message: str, status_code: int = 500):
         status_code=status_code,
         content={"error": message},
     )
+
+
+# ============================================================
+# CICLO DE VIDA DO APLICATIVO (STARTUP / SHUTDOWN)
+# ============================================================
+
+@app.on_event("startup")
+async def on_startup():
+    """Inicializa o banco SQLite e dispara o agendador de atualização meteorológica."""
+    print("[UniAtmos] Inicializando banco de dados SQLite (data/weather.db)...")
+    init_db()
+    start_weather_updater_task()
+
+
+@app.on_event("shutdown")
+async def on_shutdown():
+    """Encerra a tarefa periódica em segundo plano de forma limpa."""
+    print("[UniAtmos] Encerrando serviço de atualização em segundo plano...")
+    stop_weather_updater_task()
 
 
 # ============================================================
@@ -1247,6 +1539,30 @@ async def api_weather():
             503,
         )
     return weather
+
+
+@app.get("/api/weather/history")
+async def api_weather_history(limit: int = 50):
+    """Retorna o histórico das últimas coletas meteorológicas registradas no SQLite."""
+    safe_limit = max(1, min(200, limit))
+    return {
+        "collections": get_collections_audit(limit=safe_limit),
+        "health": get_system_health(),
+    }
+
+
+@app.get("/api/weather/health")
+async def api_weather_health():
+    """Retorna diagnósticos do banco SQLite e da rotina de atualização de 30 minutos."""
+    return get_system_health()
+
+
+@app.post("/api/weather/update")
+async def api_weather_update_now():
+    """Força uma atualização imediata da Open-Meteo para testes ou manutenção."""
+    campus = find_campus()
+    res = await execute_weather_update(campus)
+    return res
 
 
 @app.post("/api/chat")

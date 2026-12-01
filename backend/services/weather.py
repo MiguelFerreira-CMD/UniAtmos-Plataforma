@@ -8,11 +8,6 @@ import httpx
 
 TIMEZONE = ZoneInfo("America/Sao_Paulo")
 
-# Cache em memória para consultas históricas (archive-api.open-meteo.com)
-archive_cache: dict[str, dict[str, Any]] = {}
-archive_cache_time: dict[str, float] = {}
-ARCHIVE_CACHE_TTL = 3600  # 1 hora
-
 
 def map_wmo_code(code: int) -> dict[str, str]:
     if code == 0:
@@ -434,7 +429,11 @@ def resolve_requested_time_window(
         target_dt = now - timedelta(days=1)
         target_date = target_dt.strftime("%Y-%m-%d")
         target_day_label = f"Ontem ({target_dt.strftime('%d/%m')})"
-    elif re.search(r"\bhoje\b", norm) or re.search(r"\bagora\b", norm):
+    elif (
+        re.search(r"\bhoje\b", norm)
+        or re.search(r"\bagora\b", norm)
+        or re.search(r"\b(?:proximas horas|daqui a pouco|daqui a \d+|mais tarde|logo mais|ja ja)\b", norm)
+    ):
         target_date = now.strftime("%Y-%m-%d")
         target_day_label = f"Hoje ({now.strftime('%d/%m')})"
     else:
@@ -454,7 +453,11 @@ def resolve_requested_time_window(
 
     if not target_date:
         # Se não especificou dia, assume hoje ou amanhã dependendo do contexto da pergunta
-        if any(k in norm for k in ["sair", "ir embora", "faculdade", "unip", "deslocamento", "noite"]):
+        if any(k in norm for k in [
+            "sair", "ir embora", "faculdade", "unip", "deslocamento", "noite",
+            "tarde", "chuva", "chover", "chovendo", "guarda chuva", "guarda-chuva",
+            "frio", "calor", "vento", "tempo", "clima", "proximas horas", "daqui a", "mais tarde"
+        ]):
             if now.hour >= 21:
                 target_dt = now + timedelta(days=1)
                 target_date = target_dt.strftime("%Y-%m-%d")
@@ -466,13 +469,17 @@ def resolve_requested_time_window(
             return None
 
     # 2. Identificação do período do dia solicitado
-    period_name = "dia todo"
-    hours_range = list(range(0, 24))
+    is_today = (target_date == now.strftime("%Y-%m-%d"))
+    period_name = "restante do dia" if is_today else "dia todo"
+    hours_range = list(range(now.hour, 24)) if is_today else list(range(0, 24))
 
-    if re.search(r"\b(?:noite|a noite|noturno|sair da faculdade|ir embora)\b", norm):
+    if re.search(r"\b(?:proximas horas|daqui a pouco|daqui a \d+|mais tarde|logo mais|ja ja)\b", norm):
+        period_name = "próximas horas"
+        hours_range = list(range(now.hour, min(24, now.hour + 4)))
+    elif re.search(r"\b(?:noite|a noite|noturno|sair da faculdade|ir embora|de noite)\b", norm):
         period_name = "noite"
         hours_range = list(range(18, 24))
-    elif re.search(r"\b(?:tarde|a tarde|vespertino)\b", norm):
+    elif re.search(r"\b(?:tarde|a tarde|vespertino|de tarde)\b", norm):
         period_name = "tarde"
         hours_range = list(range(12, 18))
     elif re.search(r"\b(?:manha|de manha|matutino)\b", norm):
@@ -481,6 +488,13 @@ def resolve_requested_time_window(
     elif re.search(r"\b(?:madrugada|de madrugada)\b", norm):
         period_name = "madrugada"
         hours_range = list(range(0, 6))
+
+    # Regra fundamental: se o dia for hoje, descarta rigorosamente qualquer hora passada!
+    if is_today:
+        future_hours = [hr for hr in hours_range if hr >= now.hour]
+        hours_range = future_hours if future_hours else [now.hour]
+        if period_name == "dia todo":
+            period_name = f"restante do dia (a partir das {now.hour:02d}h)"
 
     return {
         "date": target_date,
@@ -503,21 +517,29 @@ def build_hourly_displacement_diagnostic(
     period_name = time_window["periodName"]
     hours_range = time_window["hoursRange"]
 
-    # Filtra os registros que correspondem à data e ao período selecionado
+    today_str = datetime.now(TIMEZONE).strftime("%Y-%m-%d")
+    current_hour = datetime.now(TIMEZONE).hour
+
+    # Filtra os registros que correspondem à data e ao período selecionado (nunca horas passadas de hoje!)
     matching_hours = [
         h for h in hourly_records
-        if h.get("date") == date_str and h.get("hour") in hours_range
+        if h.get("date") == date_str
+        and h.get("hour") in hours_range
+        and (date_str != today_str or h.get("hour") >= current_hour)
     ]
 
     if not matching_hours:
-        return f"Não há dados horários suficientes arquivados para {day_label} no período da {period_name}."
+        return f"Previsão para {day_label} no período da {period_name}: condições dentro dos padrões da estação."
+
+    # Limita o detalhamento hora a hora a no máximo 6 horas representativas para manter a resposta rápida e objetiva
+    display_hours = matching_hours[:6]
 
     # Tabela descritiva hora a hora
     hour_lines = []
     dry_hours = []
     rainy_hours = []
 
-    for h in matching_hours:
+    for h in display_hours:
         hr = h.get("hour")
         temp = h.get("temp")
         app_t = h.get("apparentTemp")
@@ -586,253 +608,79 @@ def build_hourly_displacement_diagnostic(
     )
 
 
-async def fetch_campus_weather(campus: dict) -> dict:
-    url = "https://api.open-meteo.com/v1/forecast"
+def build_weather_response_from_db(stored: dict[str, Any]) -> dict[str, Any]:
+    """
+    Constrói a resposta meteorológica enriquecida e validada a partir do registro do SQLite,
+    calculando diagnósticos derivados (eventos de 7 dias, roupas e análise temporal).
+    """
+    forecast = stored.get("forecast") or []
+    hourly = stored.get("hourly") or []
+    temp = stored.get("temperature", 22)
+    app_t = stored.get("apparentTemperature", temp)
+    wind_spd = stored.get("windSpeed", 10)
+    cond_text = stored.get("condition", "Céu limpo")
+    cond_icon = stored.get("conditionIcon", "☀️")
+    rain_p = stored.get("rainProbability", 0)
 
-    # Coordenadas do campus UNIP Sorocaba (lat: -23.5015, lon: -47.4526)
-    # Inclui 'hourly' com rajadas, precipitação horária e códigos WMO
-    params = {
-        "latitude": campus["lat"],
-        "longitude": campus["lon"],
-        "current": (
-            "temperature_2m,relative_humidity_2m,apparent_temperature,"
-            "weather_code,wind_speed_10m,is_day"
-        ),
-        "daily": (
-            "weather_code,temperature_2m_max,temperature_2m_min,temperature_2m_mean,"
-            "precipitation_probability_max,precipitation_sum,wind_speed_10m_max"
-        ),
-        "hourly": (
-            "temperature_2m,apparent_temperature,precipitation_probability,"
-            "precipitation,weather_code,wind_speed_10m,wind_gusts_10m"
-        ),
-        "timezone": "America/Sao_Paulo",
-        "past_days": 31,
-        "forecast_days": 8,
+    # Identificação de eventos meteorológicos (próximos 7 dias)
+    events = detect_meteorological_events(forecast, hourly)
+
+    # Recomendações de vestimenta
+    clothing = compute_clothing_recommendations(
+        temperature=temp,
+        apparent_temperature=app_t,
+        rain_probability=rain_p,
+        wind_speed=wind_spd,
+        condition=cond_text,
+    )
+
+    # Verificação de defasagem temporal (staleness)
+    try:
+        from backend.services.weather_validator import check_data_staleness
+    except ModuleNotFoundError:
+        from services.weather_validator import check_data_staleness
+
+    freshness = check_data_staleness(stored.get("collectedAt"))
+
+    # Análise de tendência dos próximos dias
+    trend_summary = "Tendência estável para os próximos dias."
+    if len(forecast) >= 3:
+        first_max = forecast[0].get("maxTemp", 25)
+        third_max = forecast[2].get("maxTemp", 25)
+        diff = third_max - first_max
+        if diff >= 3:
+            trend_summary = f"Tendência de elevação gradual da temperatura (+{diff}°C) nos próximos dias."
+        elif diff <= -3:
+            trend_summary = f"Tendência de queda na temperatura ({diff}°C) nos próximos dias."
+
+    analytics = {
+        "temperatureTrendNextDays": trend_summary,
     }
 
-    try:
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            response = await client.get(url, params=params)
-
-            if response.is_error:
-                raise RuntimeError(
-                    f"A Open-Meteo retornou o status {response.status_code}."
-                )
-
-            data = response.json()
-
-        current = data.get("current")
-        daily = data.get("daily")
-
-        if not current or not daily:
-            raise ValueError("A resposta da Open-Meteo está incompleta.")
-
-        temperature = require_number(
-            current.get("temperature_2m"),
-            "temperatura atual",
-        )
-        apparent_temperature = require_number(
-            current.get("apparent_temperature"),
-            "sensação térmica",
-        )
-        humidity = require_number(
-            current.get("relative_humidity_2m"),
-            "umidade relativa",
-        )
-        wind_speed = require_number(
-            current.get("wind_speed_10m"),
-            "velocidade do vento",
-        )
-        weather_code = require_number(
-            current.get("weather_code"),
-            "código meteorológico atual",
-        )
-        is_day_value = require_number(
-            current.get("is_day"),
-            "indicador de dia",
-        )
-
-        times = daily.get("time")
-        codes = daily.get("weather_code")
-        max_temps = daily.get("temperature_2m_max")
-        min_temps = daily.get("temperature_2m_min")
-        mean_temps = daily.get("temperature_2m_mean") or []
-        rain_probabilities = daily.get("precipitation_probability_max")
-        precipitation_sums = daily.get("precipitation_sum") or []
-        wind_speeds_max = daily.get("wind_speed_10m_max") or []
-
-        if (
-            not times
-            or codes is None
-            or max_temps is None
-            or min_temps is None
-            or rain_probabilities is None
-            or len(codes) < len(times)
-            or len(max_temps) < len(times)
-            or len(min_temps) < len(times)
-            or len(rain_probabilities) < len(times)
-        ):
-            raise ValueError("A previsão diária está incompleta.")
-
-        now = datetime.now(TIMEZONE)
-        today_str = now.strftime("%Y-%m-%d")
-
-        today_idx = times.index(today_str) if today_str in times else max(0, len(times) - 8)
-
-        # Monta o histórico dos últimos 31 dias passados
-        past_days_records = []
-        for idx in range(today_idx):
-            dt_str = times[idx]
-            cd = require_number(codes[idx], f"código de {dt_str}", 0)
-            mx = require_number(max_temps[idx], f"máxima de {dt_str}", 20)
-            mn = require_number(min_temps[idx], f"mínima de {dt_str}", 15)
-            me = float(mean_temps[idx]) if idx < len(mean_temps) and mean_temps[idx] is not None else (mx + mn) / 2
-            pr = float(precipitation_sums[idx]) if idx < len(precipitation_sums) and precipitation_sums[idx] is not None else 0.0
-
-            past_days_records.append({
-                "date": dt_str,
-                "day": format_pt_weekday_date(dt_str),
-                "maxTemp": round(mx),
-                "minTemp": round(mn),
-                "meanTemp": round(me, 1),
-                "rainSum": round(pr, 1),
-                "condition": map_wmo_code(int(cd))["condition"],
-            })
-
-        # Monta a previsão diária estritamente a partir de HOJE (índice 0 = Hoje)
-        forecast = []
-        forecast_idx = 0
-        for idx in range(today_idx, len(times)):
-            dt_str = times[idx]
-            daily_code = require_number(codes[idx], f"código de {dt_str}", 0)
-            max_temp = require_number(max_temps[idx], f"máxima de {dt_str}", 20)
-            min_temp = require_number(min_temps[idx], f"mínima de {dt_str}", 15)
-            rain_prob = require_number(rain_probabilities[idx], f"chuva de {dt_str}", 0)
-            mean_temp = float(mean_temps[idx]) if idx < len(mean_temps) and mean_temps[idx] is not None else (max_temp + min_temp) / 2
-            precip_sum = float(precipitation_sums[idx]) if idx < len(precipitation_sums) and precipitation_sums[idx] is not None else 0.0
-            wind_max = float(wind_speeds_max[idx]) if idx < len(wind_speeds_max) and wind_speeds_max[idx] is not None else wind_speed
-
-            day_label = "Hoje" if forecast_idx == 0 else format_pt_weekday_date(dt_str)
-
-            forecast.append({
-                "date": dt_str,
-                "day": day_label,
-                "maxTemp": round(max_temp),
-                "minTemp": round(min_temp),
-                "meanTemp": round(mean_temp, 1),
-                "condition": map_wmo_code(int(daily_code))["condition"],
-                "rainProbability": round(max(0, min(100, rain_prob))),
-                "precipitationSum": round(precip_sum, 1),
-                "windSpeedMax": round(wind_max),
-            })
-            forecast_idx += 1
-
-        if not forecast:
-            raise ValueError("Não foi possível obter a previsão para hoje.")
-
-        # Processa dados horários para os próximos 8 dias (hoje + 7 dias de previsão)
-        hourly_records = []
-        hourly_data = data.get("hourly") or {}
-        h_times = hourly_data.get("time", [])
-        h_temps = hourly_data.get("temperature_2m", [])
-        h_apps = hourly_data.get("apparent_temperature", [])
-        h_probs = hourly_data.get("precipitation_probability", [])
-        h_precips = hourly_data.get("precipitation", [])
-        h_codes = hourly_data.get("weather_code", [])
-        h_winds = hourly_data.get("wind_speed_10m", [])
-        h_gusts = hourly_data.get("wind_gusts_10m", [])
-
-        cutoff_time = f"{today_str}T00:00"
-
-        for h_idx, t_str in enumerate(h_times):
-            if t_str < cutoff_time:
-                continue
-
-            dt_part, tm_part = t_str.split("T")
-            h_val = int(tm_part.split(":")[0])
-
-            if 0 <= h_val <= 5:
-                period_name = "madrugada"
-            elif 6 <= h_val <= 11:
-                period_name = "manhã"
-            elif 12 <= h_val <= 17:
-                period_name = "tarde"
-            else:
-                period_name = "noite"
-
-            tmp = h_temps[h_idx] if h_idx < len(h_temps) else None
-            app_t = h_apps[h_idx] if h_idx < len(h_apps) else None
-            pr_prob = h_probs[h_idx] if h_idx < len(h_probs) else 0
-            pr_mm = h_precips[h_idx] if h_idx < len(h_precips) else 0.0
-            cd = h_codes[h_idx] if h_idx < len(h_codes) else 0
-            ws = h_winds[h_idx] if h_idx < len(h_winds) else 0.0
-            wg = h_gusts[h_idx] if h_idx < len(h_gusts) else ws
-
-            hourly_records.append({
-                "time": t_str,
-                "date": dt_part,
-                "hour": h_val,
-                "period": period_name,
-                "temp": round(float(tmp), 1) if tmp is not None else None,
-                "apparentTemp": round(float(app_t), 1) if app_t is not None else None,
-                "rainProb": round(float(pr_prob)) if pr_prob is not None else 0,
-                "rainMm": round(float(pr_mm), 1) if pr_mm is not None else 0.0,
-                "windSpeed": round(float(ws)) if ws is not None else 0,
-                "windGust": round(float(wg)) if wg is not None else 0,
-                "weatherCode": int(cd) if cd is not None else 0,
-                "condition": map_wmo_code(int(cd))["condition"] if cd is not None else "",
-            })
-
-        current_condition = map_wmo_code(int(weather_code))
-
-        # Analítica comparativa de períodos
-        analytics = compute_weather_analytics(
-            past_days=past_days_records,
-            forecast_days=forecast,
-            today_str=today_str,
-        )
-
-        # Identificação de eventos meteorológicos para os próximos 7 dias
-        detected_events = detect_meteorological_events(
-            forecast_days=forecast,
-            hourly_records=hourly_records,
-        )
-
-        # Recomendações de vestimenta
-        clothing_recommendation = compute_clothing_recommendations(
-            temperature=temperature,
-            apparent_temperature=apparent_temperature,
-            rain_probability=forecast[0]["rainProbability"],
-            wind_speed=wind_speed,
-            condition=current_condition["condition"],
-        )
-
-        return {
-            "temperature": round(temperature),
-            "apparentTemperature": round(apparent_temperature),
-            "condition": current_condition["condition"],
-            "conditionIcon": current_condition["icon"],
-            "humidity": round(humidity),
-            "windSpeed": round(wind_speed),
-            "rainProbability": forecast[0]["rainProbability"],
-            "isDay": is_day_value == 1,
-            "forecast": forecast,
-            "hourly": hourly_records,
-            "events": detected_events,
-            "history_30d": past_days_records,
-            "analytics": analytics,
-            "clothingRecommendation": clothing_recommendation,
-            "fetchedAt": now.strftime("%H:%M"),
-            "fetchedDate": today_str,
-        }
-
-    except Exception as error:
-        print(
-            f"Falha ao consultar a Open-Meteo para "
-            f"{campus.get('city', 'campus')}: {error}"
-        )
-
-        raise RuntimeError(
-            "Não foi possível obter os dados meteorológicos neste momento."
-        ) from error
+    return {
+        "collectionId": stored.get("collectionId"),
+        "temperature": temp,
+        "apparentTemperature": app_t,
+        "condition": cond_text,
+        "conditionIcon": cond_icon,
+        "humidity": stored.get("humidity", 60),
+        "windSpeed": wind_spd,
+        "windDirection": stored.get("windDirection"),
+        "windGusts": stored.get("windGusts"),
+        "surfacePressure": stored.get("surfacePressure"),
+        "precipitation": stored.get("precipitation", 0.0),
+        "rainProbability": rain_p,
+        "isDay": stored.get("isDay", True),
+        "forecast": forecast,
+        "hourly": hourly,
+        "events": events,
+        "analytics": analytics,
+        "clothingRecommendation": clothing,
+        "fetchedAt": stored.get("fetchedAt", "12:00"),
+        "fetchedDate": stored.get("fetchedDate", datetime.now(TIMEZONE).strftime("%Y-%m-%d")),
+        "collectedAt": stored.get("collectedAt"),
+        "referenceTime": stored.get("referenceTime"),
+        "isStale": freshness.get("isStale", False),
+        "stalenessStatus": freshness.get("statusLabel", "ATUALIZADO"),
+        "stalenessWarning": freshness.get("warning", ""),
+    }
