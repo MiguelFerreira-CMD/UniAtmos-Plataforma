@@ -2,105 +2,129 @@
 
 > **Conheça o clima de Sorocaba através do Atmos.**
 
-O **UniAtmos** é uma interface interativa de informações meteorológicas desenvolvida para apresentar dados e explicações sobre o clima de Sorocaba de forma simples, visual e amigável.
+O **UniAtmos** é uma plataforma interativa de informações meteorológicas desenvolvida para apresentar dados climáticos de forma intuitiva, visual e acessível.
 
-No centro da experiência está o **Atmos**, um robô virtual que interage com o usuário através de um chatbot e responde perguntas relacionadas à meteorologia e ao clima.
+O projeto combina informações meteorológicas, tecnologias de visualização e um assistente virtual inteligente para proporcionar uma experiência mais dinâmica e informativa.
+
+Seu principal diferencial é o **Atmos**, um robô virtual integrado à plataforma que atua como assistente meteorológico, permitindo que os usuários consultem informações e esclareçam dúvidas sobre o clima por meio de uma interface conversacional.
 
 ---
 
-## 🤖 Atmos
+## 🤖 Atmos — Assistente Virtual
 
-O **Atmos** é o robô responsável pela interação com o usuário.
+O **Atmos** é o personagem central do UniAtmos, desenvolvido para tornar a consulta de informações meteorológicas mais interativa.
 
-Possui um **chatbot integrado**, permitindo que o usuário converse e faça perguntas relacionadas ao clima.
+Por meio de um chatbot integrado, o usuário pode conversar com o assistente, realizar perguntas e receber explicações relacionadas às condições climáticas.
 
-O Atmos possui uma característica visual dinâmica: **sua cabeça muda de acordo com o horário do dia**, tornando a interface mais viva e adaptada ao momento em que o usuário está acessando o UniAtmos.
+### 🕐 Aparência dinâmica
 
-### 🕐 Comportamento visual
+O Atmos possui uma característica visual que adapta sua aparência de acordo com o horário atual:
 
-A aparência do Atmos pode variar de acordo com o período:
+- 🌅 **Manhã:** aparência temática para o período matutino.
+- ☀️ **Tarde:** aparência adaptada ao período diurno.
+- 🌙 **Noite:** aparência temática para o período noturno.
 
-* 🌅 Manhã
-* ☀️ Tarde
-* 🌙 Noite
-
-Dessa forma, a interface acompanha o horário atual e adapta a aparência do robô.
+Essa adaptação proporciona uma experiência visual mais imersiva, fazendo com que o personagem acompanhe o momento em que a plataforma é acessada.
 
 ---
 
 ## 💬 Chatbot Meteorológico
 
-O chatbot do UniAtmos é focado exclusivamente em assuntos relacionados à **meteorologia e condições climáticas**.
+O chatbot foi desenvolvido com foco em meteorologia, permitindo que o usuário interaja com o Atmos para obter informações e explicações sobre diferentes fenômenos climáticos.
 
-O usuário pode conversar com o Atmos para obter explicações e informações sobre temas como:
+Entre os assuntos abordados estão:
 
-* 🌡️ Temperatura
-* 🌧️ Chuva
-* 💨 Ventos
-* 💧 Umidade
-* ☁️ Condições do céu
-* 🌞 Previsões e condições climáticas
-* 🌎 Clima de diferentes regiões do Brasil
-* 📍 Informações meteorológicas por unidade federativa
+- 🌡️ Temperatura e sensação térmica.
+- 🌧️ Precipitação e probabilidade de chuva.
+- 💨 Velocidade e condições dos ventos.
+- 💧 Umidade do ar.
+- ☁️ Condições e características do céu.
+- 🌞 Previsões e condições meteorológicas.
+- 🌎 Informações climáticas de diferentes regiões do Brasil.
+- 📍 Consultas meteorológicas por unidade federativa.
 
-Além das respostas relacionadas ao clima, o Atmos possui **respostas configuradas para situações específicas**, garantindo uma experiência mais controlada e consistente em determinados casos.
-
----
-
-## 🇧🇷 Meteorologia no Brasil
-
-O UniAtmos foi desenvolvido com foco no território brasileiro.
-
-A interface permite consultar informações meteorológicas de diferentes **unidades da UNIP** espalhadas pelo Brasil, possibilitando visualizar as condições climáticas de cada região onde a instituição possui unidades.
-
-
-O projeto busca transformar informações meteorológicas em uma experiência mais fácil de compreender, utilizando uma interface visual e um assistente virtual.
+Além das respostas geradas para as perguntas dos usuários, o assistente também conta com respostas previamente configuradas para situações específicas, proporcionando maior consistência nas interações.
 
 ---
 
-## 🖥️ Interface
+## 🔌 Monitoramento Ambiental com Arduino
 
-A interface do UniAtmos foi desenvolvida para ser simples, moderna e interativa.
+O UniAtmos também conta com uma integração com **Arduino**, permitindo a coleta de informações ambientais por meio de sensores físicos.
 
-### Navbar
+O sistema utiliza componentes eletrônicos para realizar medições e disponibilizar os dados coletados para a plataforma.
 
-O projeto possui uma barra de navegação com acesso a diferentes áreas:
+Entre as informações monitoradas estão:
 
-* **Ajuda**
-* **Sobre**
-* **Créditos**
+- 🌡️ Temperatura ambiente.
+- 💧 Umidade do ar.
+- 🌬️ Pressão atmosférica.
+- 📊 Variações e tendências das medições.
 
-### Chat
+Os dados coletados são enviados ao backend para processamento e posterior disponibilização na interface do UniAtmos.
 
-O chatbot ocupa uma área central da interface, permitindo que o usuário envie mensagens e receba respostas do Atmos.
+Essa integração amplia as possibilidades do projeto, unindo desenvolvimento web, programação embarcada e Internet das Coisas (IoT).
 
 ---
 
-## 🏗️ Tecnologias
+## 🖥️ Interface e Experiência do Usuário
+
+A interface foi projetada para oferecer uma navegação simples, moderna e interativa, mantendo o Atmos como elemento central da experiência.
+
+### Navegação
+
+A plataforma conta com uma barra de navegação que disponibiliza acesso às seguintes áreas:
+
+- **Ajuda:** orientações sobre a utilização da plataforma.
+- **Sobre:** informações sobre o UniAtmos e sua proposta.
+- **Créditos:** identificação dos responsáveis pelo desenvolvimento.
+
+### Interface de Conversação
+
+O chatbot possui uma área dedicada à comunicação entre o usuário e o Atmos, permitindo o envio de mensagens e a apresentação das respostas em uma interface conversacional.
+
+---
+
+## 🏗️ Arquitetura e Tecnologias
+
+O UniAtmos utiliza uma arquitetura separada entre frontend, backend e hardware, permitindo organizar a interface, o processamento das informações e a coleta de dados ambientais.
 
 ### Frontend
 
-O frontend foi desenvolvido utilizando:
+Responsável pela interface visual, interações e apresentação das informações meteorológicas.
 
-* **React**
-* **TypeScript**
-* **Vite**
-* **HTML5**
-* **CSS**
+- **React** — Construção da interface.
+- **TypeScript** — Tipagem estática e organização do código.
+- **Vite** — Ambiente de desenvolvimento e build.
+- **HTML5** — Estrutura da aplicação.
+- **CSS** — Estilização e animações da interface.
 
 ### Backend
 
-O backend utiliza:
+Responsável pelo processamento das requisições, gerenciamento da lógica da aplicação e comunicação com os serviços necessários.
 
-* **Python**
-* **FastAPI**
+- **Python** — Linguagem principal do backend.
+- **FastAPI** — Framework para construção da API.
 
 ### Banco de Dados
 
-O banco de dados utiliza:
+- **SQLite** — Banco de dados relacional utilizado para armazenamento e gerenciamento das informações.
 
-* **SQlite**
+### Hardware e IoT
 
-A separação entre frontend e backend permite que a interface seja responsável pela experiência visual enquanto o backend processa a lógica e os dados necessários para o funcionamento do sistema.
+Responsável pela coleta de dados ambientais por meio de componentes físicos.
+
+- **Arduino Uno** — Plataforma de prototipagem eletrônica.
+- **Sensores ambientais** — Responsáveis pelas medições de temperatura, umidade e pressão atmosférica.
+- **Programação embarcada (C/C++)** — Desenvolvimento do código executado no microcontrolador.
 
 ---
+
+## 🎯 Objetivo do Projeto
+
+O UniAtmos busca aproximar a tecnologia da meteorologia, transformando dados climáticos em informações mais acessíveis e fáceis de compreender.
+
+Por meio da combinação de uma interface interativa, informações meteorológicas, integração com hardware e um assistente virtual, o projeto propõe uma maneira diferente de consultar e compreender as condições climáticas.
+
+---
+
+**UniAtmos — Meteorologia de um jeito mais interativo. 🌤️**
