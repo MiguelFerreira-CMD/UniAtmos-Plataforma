@@ -58,11 +58,10 @@ export default function App() {
 
   return (
     <div
-      className={`w-full text-[#263448] flex flex-col font-sans antialiased selection:bg-[#EBF2FF] selection:text-[#244FA3] transition-colors duration-500 relative bg-[#F4F3F2] ${
-        isHome
+      className={`w-full text-[#263448] flex flex-col font-sans antialiased selection:bg-[#EBF2FF] selection:text-[#244FA3] transition-colors duration-500 relative bg-[#F4F3F2] ${isHome
           ? "h-screen max-h-screen overflow-hidden"
           : "min-h-screen overflow-x-hidden"
-      }`}
+        }`}
       style={{ backgroundColor: "#F4F3F2" }}
     >
       {/* 1. NAVBAR COM LOGO OFICIAL E LINKS */}
@@ -80,7 +79,7 @@ export default function App() {
 
           {/* TÍTULO E DESCRIÇÃO CENTRALIZADOS NO TOPO */}
           <div className="text-center space-y-1 z-10 select-none pt-4 sm:pt-6 pb-1 shrink-0">
-            <h1 className="text-3xl sm:text-4xl md:text-5xl font-black tracking-tight text-zinc-950">
+            <h1 className="text-3xl sm:text-4xl md:text-5xl font-black tracking-tight text-[#203a6d]">
               Atmos
             </h1>
             <p className="text-xs sm:text-sm font-medium text-[#475569]">
@@ -89,26 +88,23 @@ export default function App() {
           </div>
 
           <section
-            className={`w-full mx-auto px-4 sm:px-6 transition-all duration-700 ease-in-out flex-1 min-h-0 ${
-              isChatExpanded
+            className={`w-full mx-auto px-4 sm:px-6 transition-all duration-700 ease-in-out flex-1 min-h-0 ${isChatExpanded
                 ? "max-w-[1400px] pt-3 sm:pt-5 lg:pt-6 pb-6 flex flex-col lg:flex-row gap-8 lg:gap-12 items-start justify-center"
                 : "max-w-7xl pt-1 pb-6 flex flex-col items-center justify-center"
-            }`}
+              }`}
           >
             {/* 1. ROBÔ ATMOS 3D */}
             <div
-              className={`transition-all duration-700 ease-in-out flex flex-col items-center bg-transparent ${
-                isChatExpanded
+              className={`transition-all duration-700 ease-in-out flex flex-col items-center bg-transparent ${isChatExpanded
                   ? "w-full lg:w-[480px] xl:w-[540px] lg:sticky lg:top-20 shrink-0 lg:-mt-6 xl:-mt-8"
                   : "w-full max-w-4xl"
-              }`}
+                }`}
             >
               <div
-                className={`w-full relative flex items-center justify-center transition-all duration-700 pointer-events-auto bg-transparent ${
-                  isChatExpanded
+                className={`w-full relative flex items-center justify-center transition-all duration-700 pointer-events-auto bg-transparent ${isChatExpanded
                     ? "h-[360px] sm:h-[440px] lg:h-[540px] xl:h-[580px]"
                     : "h-[400px] sm:h-[480px] md:h-[530px]"
-                }`}
+                  }`}
               >
                 <RobotHero
                   pantallaColor={theme.primary}
@@ -122,11 +118,10 @@ export default function App() {
 
             {/* 2. CHAT CLIMÁTICO ATMOS */}
             <div
-              className={`transition-all duration-700 ease-in-out ${
-                isChatExpanded
+              className={`transition-all duration-700 ease-in-out ${isChatExpanded
                   ? "flex-1 w-full min-w-0 max-w-3xl xl:max-w-4xl"
                   : "w-full -mt-12 sm:-mt-16 md:-mt-20 z-20 relative flex justify-center pb-12"
-              }`}
+                }`}
             >
               <AtmosChat
                 theme={theme}

@@ -6,6 +6,7 @@ Localização do banco: data/weather.db (backend/data/weather.db)
 
 import os
 import sqlite3
+import json
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -50,14 +51,15 @@ def get_db_path() -> Path:
 def get_connection():
     """
     Gerenciador de contexto para conexão com o SQLite.
-    Garante abertura com WAL, chaves estrangeiras, gerenciamento de transação (commit/rollback)
+    Garante chaves estrangeiras, gerenciamento de transação (commit/rollback)
     e fechamento obrigatório no finally, evitando vazamento de conexões e locks no Windows.
     """
     db_path = get_db_path()
     conn = sqlite3.connect(str(db_path), timeout=15.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA temp_store = MEMORY;")
     try:
         with conn:
             yield conn
@@ -71,6 +73,7 @@ def init_db() -> None:
     Executado automaticamente na inicialização do backend.
     """
     with get_connection() as conn:
+        conn.execute("PRAGMA journal_mode = WAL;")
         conn.executescript("""
         -- 1. Metadados e auditoria de cada coleta realizada
         CREATE TABLE IF NOT EXISTS weather_collections (
@@ -176,7 +179,44 @@ def init_db() -> None:
             value TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
+
+        -- 6. Leituras independentes da estação física ESP32 (não misturar com Open-Meteo)
+        CREATE TABLE IF NOT EXISTS arduino_station_readings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            received_at TEXT NOT NULL,
+            device_id TEXT NOT NULL DEFAULT 'uniatmos-esp32',
+            temperature_dht_c REAL,
+            humidity_percent REAL,
+            temperature_bmp_c REAL,
+            pressure_hpa REAL,
+            ldr_raw INTEGER,
+            ldr_percent REAL,
+            mq135_raw INTEGER,
+            mq135_millivolts INTEGER,
+            mq135_ao_millivolts INTEGER,
+            mq135_warmed_up INTEGER NOT NULL DEFAULT 0,
+            rain_tip_count INTEGER,
+            rainfall_mm REAL,
+            hx711_raw INTEGER,
+            hx711_enabled INTEGER NOT NULL DEFAULT 0,
+            dht_valid INTEGER NOT NULL DEFAULT 0,
+            bmp_valid INTEGER NOT NULL DEFAULT 0,
+            hx711_valid INTEGER NOT NULL DEFAULT 0,
+            source TEXT NOT NULL DEFAULT 'esp32',
+            is_simulated INTEGER NOT NULL DEFAULT 0,
+            station_payload_json TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_arduino_station_received_at
+            ON arduino_station_readings(received_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_arduino_station_source
+            ON arduino_station_readings(source, received_at DESC);
         """)
+
+        # Migração aditiva: preserva integralmente os registros anteriores.
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(arduino_station_readings)").fetchall()}
+        if "station_payload_json" not in columns:
+            conn.execute("ALTER TABLE arduino_station_readings ADD COLUMN station_payload_json TEXT")
 
 
 def set_system_state(key: str, value: str) -> None:
@@ -662,3 +702,186 @@ def prune_old_collections(days_to_keep: int = 45) -> int:
         set_system_state("last_pruned_count", str(deleted_count))
 
     return deleted_count
+
+
+# ============================================================
+# ESTAÇÃO FÍSICA ESP32 — DADOS INDEPENDENTES DA OPEN-METEO
+# ============================================================
+
+def save_arduino_reading(data: dict[str, Any], source: str = "esp32", is_simulated: bool = False, station_payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Salva uma leitura recebida do ESP32 (ou simulador) na tabela exclusiva da estação."""
+    received_at = datetime.now(TIMEZONE).isoformat()
+    fields = (
+        "device_id", "temperature_dht_c", "humidity_percent", "temperature_bmp_c",
+        "pressure_hpa", "ldr_raw", "ldr_percent", "mq135_raw", "mq135_millivolts",
+        "mq135_ao_millivolts", "mq135_warmed_up", "rain_tip_count", "rainfall_mm",
+        "hx711_raw", "hx711_enabled", "dht_valid", "bmp_valid", "hx711_valid",
+    )
+    values = [data.get(field) for field in fields]
+    values[0] = str(values[0] or "uniatmos-esp32")[:64]
+    # Normaliza booleanos para INTEGER no SQLite.
+    for index, field in enumerate(fields):
+        if field in {"mq135_warmed_up", "hx711_enabled", "dht_valid", "bmp_valid", "hx711_valid"}:
+            values[index] = 1 if bool(values[index]) else 0
+
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO arduino_station_readings (
+                received_at, device_id, temperature_dht_c, humidity_percent,
+                temperature_bmp_c, pressure_hpa, ldr_raw, ldr_percent,
+                mq135_raw, mq135_millivolts, mq135_ao_millivolts, mq135_warmed_up,
+                rain_tip_count, rainfall_mm, hx711_raw, hx711_enabled,
+                dht_valid, bmp_valid, hx711_valid, source, is_simulated, station_payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                received_at, *values, source, 1 if is_simulated else 0,
+                json.dumps(station_payload, ensure_ascii=False, separators=(",", ":")) if station_payload is not None else None,
+            ],
+        )
+        reading_id = cursor.lastrowid
+
+    return get_latest_arduino_reading() or {"id": reading_id, "received_at": received_at}
+
+
+def get_latest_arduino_reading() -> dict[str, Any] | None:
+    """Retorna a última leitura da estação, sem consultar ou misturar dados da Open-Meteo."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM arduino_station_readings ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_arduino_readings_history(limit: int = 50) -> list[dict[str, Any]]:
+    """Retorna as últimas leituras da estação física/simulador."""
+    safe_limit = max(1, min(500, int(limit)))
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM arduino_station_readings ORDER BY id DESC LIMIT ?",
+            (safe_limit,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def get_arduino_rain_5h_summary(reference_time: datetime | None = None) -> dict[str, Any]:
+    """
+    Calcula o acumulado de chuva (pulsos e mm) na janela móvel das últimas 5 horas
+    a partir dos registros reais armazenados em `arduino_station_readings`.
+    Considera reinícios do contador do ESP32 e desconsidera pulsos anteriores à janela.
+    """
+    now = reference_time or datetime.now(TIMEZONE)
+    cutoff = now - timedelta(hours=5)
+
+    # Um reset manual do contador inicia uma nova janela de chuva.
+    # Assim, pulsos acumulados antes do reset não voltam a aparecer no chatbot.
+    reset_at = get_system_state("arduino_rain_reset_at")
+    if reset_at:
+        try:
+            reset_datetime = datetime.fromisoformat(reset_at)
+            if reset_datetime.tzinfo is None:
+                reset_datetime = reset_datetime.replace(tzinfo=TIMEZONE)
+            cutoff = max(cutoff, reset_datetime)
+        except (TypeError, ValueError):
+            pass
+
+    cutoff_iso = cutoff.isoformat()
+    rain_mm_per_pulse = 0.64
+
+    with get_connection() as conn:
+        anchor_row = conn.execute(
+            """
+            SELECT received_at, rain_tip_count, station_payload_json
+            FROM arduino_station_readings
+            WHERE received_at < ? AND rain_tip_count IS NOT NULL
+            ORDER BY id DESC LIMIT 1
+            """,
+            (cutoff_iso,),
+        ).fetchone()
+
+        window_rows = conn.execute(
+            """
+            SELECT received_at, rain_tip_count, station_payload_json
+            FROM arduino_station_readings
+            WHERE received_at >= ? AND received_at <= ? AND rain_tip_count IS NOT NULL
+            ORDER BY id ASC
+            """,
+            (cutoff_iso, now.isoformat()),
+        ).fetchall()
+
+    if not window_rows:
+        return {
+            "pulses_5h": 0,
+            "rain_5h_mm": 0.0,
+            "has_window_data": False,
+            "window_hours": 5,
+            "mm_per_pulse": rain_mm_per_pulse,
+        }
+
+    pulses_5h = 0
+    if anchor_row is not None:
+        prev_count = int(anchor_row["rain_tip_count"])
+        start_idx = 0
+    else:
+        first_row = window_rows[0]
+        first_count = int(first_row["rain_tip_count"])
+        uptime_s = None
+        raw_payload = first_row["station_payload_json"]
+        if raw_payload:
+            try:
+                payload = json.loads(raw_payload)
+                if isinstance(payload, dict) and isinstance(payload.get("up"), (int, float)):
+                    uptime_s = float(payload["up"])
+            except (TypeError, ValueError, json.JSONDecodeError):
+                uptime_s = None
+
+        # Se o ESP32 iniciou dentro das últimas 5h (uptime < 18000s), todos os pulsos desde 0 são da janela.
+        if uptime_s is not None and uptime_s < 18000:
+            prev_count = 0
+            start_idx = 0
+        else:
+            prev_count = first_count
+            start_idx = 1
+
+    for row in window_rows[start_idx:]:
+        curr_count = int(row["rain_tip_count"])
+        if curr_count >= prev_count:
+            pulses_5h += curr_count - prev_count
+        else:
+            # Contador reiniciou (reboot do ESP32) dentro da janela
+            pulses_5h += curr_count
+        prev_count = curr_count
+
+    return {
+        "pulses_5h": pulses_5h,
+        "rain_5h_mm": round(pulses_5h * rain_mm_per_pulse, 2),
+        "has_window_data": True,
+        "window_hours": 5,
+        "mm_per_pulse": rain_mm_per_pulse,
+    }
+
+
+def get_arduino_health() -> dict[str, Any]:
+    """Resume a disponibilidade e a origem da última leitura recebida da estação."""
+    latest = get_latest_arduino_reading()
+    with get_connection() as conn:
+        total = conn.execute(
+            "SELECT COUNT(*) AS total FROM arduino_station_readings"
+        ).fetchone()["total"]
+    age_seconds = None
+    if latest:
+        try:
+            received = datetime.fromisoformat(latest["received_at"])
+            age_seconds = max(0, int((datetime.now(TIMEZONE) - received).total_seconds()))
+        except (TypeError, ValueError):
+            age_seconds = None
+    return {
+        "available": latest is not None,
+        "status": "online" if age_seconds is not None and age_seconds <= 30 else ("offline" if latest else "waiting"),
+        "totalReadings": total,
+        "lastReceivedAt": latest.get("received_at") if latest else None,
+        "ageSeconds": age_seconds,
+        "source": latest.get("source") if latest else None,
+        "isSimulated": bool(latest.get("is_simulated")) if latest else None,
+    }

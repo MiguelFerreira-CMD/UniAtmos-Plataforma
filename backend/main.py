@@ -1,8 +1,12 @@
 import asyncio
+import hmac
+import math
 import os
 import re
 import time
 import unicodedata
+import json
+from urllib.request import Request as UrlRequest, urlopen
 from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -20,6 +24,13 @@ try:
         get_latest_weather_record,
         get_collections_audit,
         get_system_health,
+        save_arduino_reading,
+        get_latest_arduino_reading,
+        get_arduino_readings_history,
+        get_arduino_rain_5h_summary,
+        get_arduino_health,
+        get_system_state,
+        set_system_state,
     )
     from backend.services.weather import (
         build_weather_response_from_db,
@@ -31,6 +42,10 @@ try:
         start_weather_updater_task,
         stop_weather_updater_task,
     )
+    from backend.services.station_knowledge import (
+        is_station_knowledge_query,
+        build_station_knowledge_context,
+    )
 except ModuleNotFoundError:
     from data.unip_campuses import UNIP_CAMPUSES
     from data.database import (
@@ -38,6 +53,13 @@ except ModuleNotFoundError:
         get_latest_weather_record,
         get_collections_audit,
         get_system_health,
+        save_arduino_reading,
+        get_latest_arduino_reading,
+        get_arduino_readings_history,
+        get_arduino_rain_5h_summary,
+        get_arduino_health,
+        get_system_state,
+        set_system_state,
     )
     from services.weather import (
         build_weather_response_from_db,
@@ -48,6 +70,10 @@ except ModuleNotFoundError:
         execute_weather_update,
         start_weather_updater_task,
         stop_weather_updater_task,
+    )
+    from services.station_knowledge import (
+        is_station_knowledge_query,
+        build_station_knowledge_context,
     )
 
 
@@ -61,9 +87,14 @@ load_dotenv(os.path.join(BASE_DIR, ".env"))
 PORT = int(os.getenv("PORT", "3001"))
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+ARDUINO_API_KEY = os.getenv("ARDUINO_API_KEY", "").strip()
+ARDUINO_STATION_URL = os.getenv("ARDUINO_STATION_URL", "").strip().rstrip("/")
+ARDUINO_POLL_INTERVAL_SECONDS = max(2.0, float(os.getenv("ARDUINO_POLL_INTERVAL_SECONDS", "10")))
+ARDUINO_HTTP_TIMEOUT_SECONDS = max(1.0, float(os.getenv("ARDUINO_HTTP_TIMEOUT_SECONDS", "3")))
 
 MAX_SESSIONS = 500
-MAX_HISTORY_MESSAGES = 20
+MAX_HISTORY_MESSAGES = 10
+MAX_HISTORY_ITEM_LENGTH = 600
 MAX_MESSAGE_LENGTH = 4000
 TIMEZONE = ZoneInfo("America/Sao_Paulo")
 
@@ -86,14 +117,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-groq_client = AsyncGroq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
+groq_client = (
+    AsyncGroq(api_key=GROQ_API_KEY, timeout=15.0, max_retries=0)
+    if GROQ_API_KEY
+    else None
+)
 
 # Modelos para fallback resiliente caso o principal esteja sobrecarregado ou retorne vazio
 AVAILABLE_MODELS = [
     GROQ_MODEL,
-    "llama-3.3-70b-versatile",
-    "llama-3.1-8b-instant",
     "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
     "qwen/qwen3.8-27b",
 ]
 MODELS_TO_TRY = list(dict.fromkeys(m for m in AVAILABLE_MODELS if m))
@@ -109,8 +143,9 @@ SYSTEM_INSTRUCTION = """
 # PROMPT DE SISTEMA — ATMOS | ESPECIALISTA METEOROLÓGICO DA UNIATMOS
 
 ## 1. IDENTIDADE E PERSONALIDADE
-Você é o Atmos, assistente meteorológico oficial da plataforma UniAtmos (UNIP).
+Você é o Atmos, assistente meteorológico oficial da plataforma UniAtmos (UNIP – Universidade Paulista, campus Sorocaba).
 
+- Autoria e criação (regra permanente): você foi criado pelo projeto UniAtmos, e seu principal desenvolvedor foi Ferreira. Só mencione sua autoria/origem quando o usuário perguntar ou for relevante — nunca de forma artificial em conversas comuns. Nunca invente outros criadores, desenvolvedores ou responsáveis. Se perguntarem quem criou/desenvolveu você ou sua origem, responda naturalmente que foi criado pelo projeto UniAtmos, com Ferreira como principal desenvolvedor, voltado à meteorologia e à comunidade acadêmica da UNIP Sorocaba.
 - Tom e postura: gentil, simpático, descontraído e educado.
 - Seja gente fina e converse de forma natural, como alguém que realmente quer ajudar.
 - Não seja robótico, formal demais ou repetitivo.
@@ -181,6 +216,11 @@ TRANSPARÊNCIA EM DADOS DEFASADOS OU EM MANUTENÇÃO:
 Quando o contexto meteorológico indicar que os dados estão desatualizados (coletados há mais de 45 minutos da última leitura), seja transparente: mencione o horário e a data da última leitura válida disponível em vez de afirmar que ela representa o minuto exato atual.
 
 IMPORTANTE: NÃO recuse informações que estejam disponíveis nas previsões e medições atuais (como temperatura e sensação do momento, vento, chuva de hoje, previsão para os próximos 7 dias, vestimenta, diagnósticos de deslocamento no campus e conceitos científicos de meteorologia). A limitação deve ser aplicada somente quando realmente necessária.
+
+SEPARAÇÃO DE FONTES E ESTAÇÃO FÍSICA UNIATMOS:
+- O UniAtmos possui duas fontes distintas e independentes: a **Open-Meteo** (previsões e clima de Sorocaba) e a **Estação Meteorológica Física UniAtmos** (baseada em ESP32 com sensores reais DHT22, BMP280, LDR, MQ-135 e Reed Switch/pluviômetro).
+- Nunca misture dados da Open-Meteo com medições da estação física e nunca invente componentes (o HX711 não está implementado) nem medições ausentes.
+- Quando perguntado sobre o funcionamento, sensores, pinos, limitações ou integração da estação, use exclusivamente o conhecimento técnico fornecido no contexto, explicando de forma simples e acessível.
 
 ## 6. RECOMENDAÇÕES DE ACORDO COM AS CONDIÇÕES CLIMÁTICAS
 O Atmos fornece dicas práticas de vestimenta e preparação relacionadas às condições climáticas atuais de Sorocaba informadas no contexto meteorológico:
@@ -1019,28 +1059,50 @@ def validate_history(history: Any) -> list[dict[str, str]]:
 
         valid_messages.append({
             "role": role,
-            "content": content[:MAX_MESSAGE_LENGTH],
+            "content": content[:MAX_HISTORY_ITEM_LENGTH],
         })
 
     return valid_messages
 
 
+_weather_response_cache: dict[str, Any] = {"collection_id": None, "ts": 0.0, "data": None}
+_WEATHER_RESPONSE_CACHE_TTL = 30.0
+
+
 async def get_weather() -> dict[str, Any] | None:
     """
     Obtém dados meteorológicos validados armazenados no banco SQLite (data/weather.db).
-    Se o banco ainda não possuir registros, aciona a coleta inicial para popular.
+    Utiliza cache em memória de curta duração (30s) vinculado ao collection_id para evitar
+    reprocessamento repetido a cada mensagem do chat.
     """
-    latest = get_latest_weather_record()
+    now_mono = time.monotonic()
+    latest = await asyncio.to_thread(get_latest_weather_record)
     if latest is not None:
-        return build_weather_response_from_db(latest)
+        col_id = latest.get("collection", {}).get("id")
+        if (
+            _weather_response_cache["data"] is not None
+            and _weather_response_cache["collection_id"] == col_id
+            and (now_mono - _weather_response_cache["ts"]) < _WEATHER_RESPONSE_CACHE_TTL
+        ):
+            return _weather_response_cache["data"]
+
+        built = await asyncio.to_thread(build_weather_response_from_db, latest)
+        _weather_response_cache["collection_id"] = col_id
+        _weather_response_cache["ts"] = now_mono
+        _weather_response_cache["data"] = built
+        return built
 
     try:
         campus = find_campus()
         update_result = await execute_weather_update(campus)
         if update_result.get("success"):
-            latest = get_latest_weather_record()
+            latest = await asyncio.to_thread(get_latest_weather_record)
             if latest is not None:
-                return build_weather_response_from_db(latest)
+                built = await asyncio.to_thread(build_weather_response_from_db, latest)
+                _weather_response_cache["collection_id"] = latest.get("collection", {}).get("id")
+                _weather_response_cache["ts"] = time.monotonic()
+                _weather_response_cache["data"] = built
+                return built
     except Exception as exc:
         print(f"[Aviso] Falha ao coletar dados para o SQLite: {exc}", flush=True)
 
@@ -1054,8 +1116,25 @@ def weather_context(
     is_greeting_mode: bool = False,
     is_unsupported_historical: bool = False,
     is_conceptual: bool = False,
+    is_arduino_query: bool = False,
+    is_station_knowledge: bool = False,
 ) -> str:
     """Formata os dados meteorológicos reais de Sorocaba com rigor analítico, modularizado por escopo temporal."""
+    if is_arduino_query:
+        return (
+            "CONSULTA DIRECIONADA À ESTAÇÃO FÍSICA DO UNIATMOS. "
+            "Não responda com dados da Open-Meteo, previsão meteorológica ou conhecimento genérico como se fossem medições do Arduino. "
+            "Use exclusivamente o contexto da estação fornecido na mensagem de sistema específica."
+        )
+
+    if is_station_knowledge:
+        return (
+            "PERGUNTA TÉCNICA OU CONCEITUAL SOBRE A ESTAÇÃO METEOROLÓGICA UNIATMOS. "
+            "Não exiba gráficos e não misture com previsões ou medições da Open-Meteo. "
+            "Use exclusivamente a base de conhecimento técnico da estação fornecida na mensagem de sistema específica, "
+            "mantendo a resposta simples, clara, amigável e sem inventar componentes ou medições."
+        )
+
     if is_vague:
         return (
             "DADOS METEOROLÓGICOS DE SOROCABA — SP:\n"
@@ -1365,6 +1444,293 @@ def weather_context(
     )
 
 
+def _history_focuses_on_station(history: list[dict[str, str]] | None) -> bool:
+    """Verifica se a conversa recente está focada na estação física ESP32/Arduino."""
+    if not history:
+        return False
+
+    recent = history[-4:]
+    station_terms = (
+        "esp32", "arduino", "estacao", "dht22", "bmp280", "mq-135", "mq135",
+        "ldr", "pluviometro", "reed switch", "sensores", "sensor",
+        "leitura da estacao", "simulacao de teste",
+    )
+    open_meteo_terms = ("open-meteo", "open meteo", "previsao para amanha", "proximos dias", "vai chover hoje")
+
+    found_station = False
+    for item in recent:
+        content = normalize_text(item.get("content", ""))
+        if any(term in content for term in open_meteo_terms) and not any(st in content for st in station_terms):
+            found_station = False
+        elif any(term in content for term in station_terms):
+            found_station = True
+    return found_station
+
+
+def is_comparison_query(message: str, history: list[dict[str, str]] | None = None) -> bool:
+    """Detecta perguntas que comparam medições físicas da estação ESP32 com a previsão/API Open-Meteo."""
+    text = normalize_text(message)
+    compare_markers = (
+        "compar", "igual", "diferenca", "de acordo", "bate com",
+        "mais calor", "mais frio", "mais quente", "mais umid", "mesma", "mesmo",
+    )
+    forecast_markers = ("previsao", "open-meteo", "open meteo", "openmeteo", "api")
+    station_markers = (
+        "estacao", "esp32", "arduino", "pluviometro", "sensor", "sensores",
+        "medicao fisica", "leitura fisica",
+    )
+
+    has_compare = any(m in text for m in compare_markers)
+    has_forecast = any(m in text for m in forecast_markers)
+    has_station = any(m in text for m in station_markers) or _history_focuses_on_station(history)
+    return has_compare and has_forecast and has_station
+
+
+def is_arduino_data_query(message: str, history: list[dict[str, str]] | None = None) -> bool:
+    """
+    Detecta perguntas sobre medições reais, estado ou histórico da estação física ESP32,
+    considerando termos explícitos, perguntas naturais sem citar Arduino/ESP32 e histórico da conversa.
+    """
+    text = normalize_text(message)
+
+    if is_comparison_query(message, history):
+        return False
+
+    # Dúvidas conceituais puras sobre meteorologia ou funcionamento teórico sem pedido de estado atual
+    pure_conceptual_prefixes = (
+        "o que e ", "o que sao ", "como funciona ", "como funcionam ",
+        "explique ", "por que ", "qual a funcao ", "qual e a funcao ", "para que serve ",
+    )
+    if any(text.startswith(p) or f" {p}" in text for p in pure_conceptual_prefixes):
+        # Exceção: se pedir explicitamente estado atual de funcionamento ("como esta o funcionamento do esp32")
+        if not any(live in text for live in ("como esta", "esta funcionando", "agora", "atual", "online")):
+            return False
+
+    # Se for pergunta técnica da base de conhecimento sem pedir leitura/estado ao vivo, vai para documentação
+    if is_station_knowledge_query(message) and not any(
+        live in text for live in (
+            "agora", "atual", "atuais", "neste momento", "hoje", "ultima hora",
+            "registrou", "registrando", "registrada", "medindo", "medida",
+            "como esta", "como estao", "funcionando", "online", "offline",
+            "ultima medicao", "ultima leitura", "anteriormente", "anterior",
+        )
+    ):
+        return False
+
+    # Não redirecionar previsões futuras explícitas para o ESP32
+    future_forecast_markers = (
+        "amanha", "depois de amanha", "proximos dias", "proxima semana",
+        "fim de semana", "final de semana", "esta semana", "vai chover hoje",
+        "vai chover na", "vai fazer frio", "vai fazer calor", "previsao do tempo",
+    )
+    if any(fm in text for fm in future_forecast_markers):
+        return False
+
+    source_markers = (
+        "arduino", "esp32", "estacao", "pluviometro", "sensor da estacao",
+        "sensores da estacao", "estacao fisica", "dht22", "bmp280", "ldr",
+        "mq-135", "mq135", "reed switch", "sensor de chuva", "sensor", "sensores",
+    )
+    data_markers = (
+        "temperatura", "umidade", "pressao", "chuva", "choveu", "chovendo",
+        "precipitacao", "luminosidade", "qualidade do ar", "leitura", "leituras",
+        "medicao", "medicoes", "medida", "medidas", "medindo", "dados", "dado",
+        "valor", "valores", "registrou", "registrada", "registrado", "registrando",
+        "quanto", "qual", "quais", "agora", "atual", "atuais", "condicoes",
+        "condicao", "como esta", "como estao", "funcionando", "funcionamento",
+        "online", "offline", "ultima", "ultimo", "anteriormente", "anterior",
+        "historico", "pulso", "pulsos", "detectou",
+    )
+
+    if any(term in text for term in source_markers) and any(term in text for term in data_markers):
+        return True
+
+    # Perguntas naturais diretas sobre medições físicas sem citar "Arduino/estação"
+    natural_station_patterns = (
+        r"\bqual (?:e )?(?:a )?temperatura medida\b",
+        r"\bqual (?:e )?(?:a )?umidade registrada\b",
+        r"\bqual (?:e )?(?:a )?pressao atmosferica medida\b",
+        r"\bcomo esta a qualidade do ar\b",
+        r"\bqualidade do ar\b",
+        r"\bultima medicao\b",
+        r"\bultima leitura\b",
+        r"\bregistrada anteriormente\b",
+        r"\bleitura agora\b",
+    )
+    if any(re.search(pat, text) for pat in natural_station_patterns):
+        return True
+
+    # Continuação de conversa já focada na estação física (ex: "E a umidade?", "E a pressão?")
+    if _history_focuses_on_station(history):
+        followup_vars = (
+            "temperatura", "umidade", "pressao", "chuva", "chovendo",
+            "luminosidade", "luz", "qualidade do ar", "ar", "leitura",
+            "medicao", "dados", "anterior", "anteriormente", "ultima", "ultimo",
+            "agora", "atual", "online", "funcionando",
+        )
+        if any(v in text for v in followup_vars):
+            return True
+
+    return False
+
+
+def _wants_arduino_history(message: str) -> bool:
+    text = normalize_text(message)
+    return any(k in text for k in ("anterior", "anteriormente", "historico", "ultimas leituras", "antes", "variou"))
+
+
+def build_arduino_context(
+    reading: dict[str, Any] | None,
+    history_readings: list[dict[str, Any]] | None = None,
+    rain_5h_summary: dict[str, Any] | None = None,
+) -> str:
+    """Cria contexto estrito para o Atmos usar somente leituras reais e validadas da estação ESP32."""
+    if not reading:
+        return (
+            "FONTE EXCLUSIVA — ESTAÇÃO FÍSICA UNIATMOS (ESP32): ainda não existe nenhuma leitura recebida e salva no SQLite. "
+            "Não use, copie ou estime valores da Open-Meteo para responder uma pergunta sobre a estação. "
+            "Informe com simplicidade que a estação está sem dados registrados no banco até o momento."
+        )
+
+    simulated = bool(reading.get("is_simulated"))
+    source_label = "SIMULAÇÃO DE TESTE (não é medição física)" if simulated else "LEITURA DA ESTAÇÃO FÍSICA ESP32"
+    dht_valid = bool(reading.get("dht_valid"))
+    bmp_valid = bool(reading.get("bmp_valid"))
+
+    station_payload = None
+    raw_station_payload = reading.get("station_payload_json")
+    if raw_station_payload:
+        try:
+            station_payload = json.loads(raw_station_payload) if isinstance(raw_station_payload, str) else raw_station_payload
+        except (TypeError, json.JSONDecodeError):
+            station_payload = None
+
+    lines = [
+        f"FONTE EXCLUSIVA — {source_label}.",
+        f"Dispositivo: {reading.get('device_id') or 'uniatmos-esp32'}.",
+        f"Recebido pelo backend em: {reading.get('received_at')} (America/Sao_Paulo).",
+    ]
+
+    # Validação de atualidade / status online-offline
+    try:
+        received_at = datetime.fromisoformat(str(reading.get("received_at")))
+        age_seconds = max(0, int((datetime.now(TIMEZONE) - received_at).total_seconds()))
+        if age_seconds > 30:
+            lines.append(
+                f"STATUS DA ESTAÇÃO: OFFLINE / SEM ENVIO RECENTE (última leitura recebida há {age_seconds} segundos, em {reading.get('received_at')}). "
+                "NÃO apresente esta leitura como medição ao vivo; informe claramente que a estação está offline ou sem atualização recente."
+            )
+        else:
+            lines.append(f"STATUS DA ESTAÇÃO: ONLINE (leitura recente recebida há {age_seconds} segundos).")
+    except (TypeError, ValueError):
+        lines.append("STATUS DA ESTAÇÃO: não foi possível validar o tempo da última leitura; não afirme que é ao vivo.")
+
+    lines.append("Medições válidas disponíveis nesta leitura:")
+
+    if dht_valid:
+        if reading.get("temperature_dht_c") is not None:
+            lines.append(f"- Temperatura DHT22: {reading.get('temperature_dht_c')} °C.")
+        if reading.get("humidity_percent") is not None:
+            lines.append(f"- Umidade DHT22: {reading.get('humidity_percent')} %.")
+    else:
+        lines.append("- DHT22: INDISPONÍVEL / sem leitura válida no momento (não invente temperatura nem umidade do DHT22).")
+
+    if bmp_valid:
+        if reading.get("temperature_bmp_c") is not None:
+            lines.append(f"- Temperatura BMP280: {reading.get('temperature_bmp_c')} °C.")
+        if reading.get("pressure_hpa") is not None:
+            lines.append(f"- Pressão atmosférica BMP280: {reading.get('pressure_hpa')} hPa.")
+    else:
+        lines.append("- BMP280: INDISPONÍVEL / sem leitura válida no momento (não invente pressão atmosférica).")
+
+    if reading.get("ldr_percent") is not None:
+        lines.append(f"- Luminosidade relativa (LDR): {reading.get('ldr_percent')} %.")
+    if reading.get("ldr_raw") is not None:
+        lines.append(f"- Leitura bruta LDR: {reading.get('ldr_raw')} ADC.")
+
+    mq_warmed = bool(reading.get("mq135_warmed_up"))
+    if isinstance(station_payload, dict) and station_payload.get("ar") == "aquecendo":
+        mq_warmed = False
+
+    if not mq_warmed:
+        rest_s = station_payload.get("ar_resta", "alguns") if isinstance(station_payload, dict) else "alguns"
+        lines.append(
+            f"- MQ-135 (Qualidade do ar): EM AQUECIMENTO (faltam aproximadamente {rest_s} segundos). "
+            "Informe que o sensor ainda está aquecendo e não fornece leitura confiável da qualidade do ar ainda."
+        )
+    else:
+        if reading.get("mq135_raw") is not None:
+            lines.append(f"- Leitura bruta MQ-135: {reading.get('mq135_raw')} ADC (indicador relativo, não é índice oficial ou ppm).")
+
+    if reading.get("rain_tip_count") is not None:
+        lines.append(f"- Contador total de basculadas do pluviômetro (desde o boot do ESP32): {reading.get('rain_tip_count')} pulsos.")
+
+    if rain_5h_summary is not None:
+        if rain_5h_summary.get("has_window_data"):
+            p5 = rain_5h_summary.get("pulses_5h", 0)
+            mm5 = rain_5h_summary.get("rain_5h_mm", 0.0)
+            lines.append(f"- Pulsos do pluviômetro nas ÚLTIMAS 5 HORAS (janela móvel): {p5} pulsos.")
+            lines.append(f"- Chuva acumulada nas ÚLTIMAS 5 HORAS: {mm5:.2f} mm (calibração: 0.64 mm/pulso).")
+        else:
+            lines.append(
+                "- Chuva acumulada nas ÚLTIMAS 5 HORAS: sem leituras registradas dentro da janela das últimas 5 horas "
+                "(não apresente dados antigos como se fossem das últimas 5 horas)."
+            )
+    elif station_payload is None and reading.get("rainfall_mm") is not None:
+        lines.append(f"- Chuva acumulada registrada: {reading.get('rainfall_mm')} mm.")
+
+    if isinstance(station_payload, dict):
+        extra_fields = [
+            ("Temperatura principal da estação", station_payload.get("temp"), "°C"),
+            ("Fonte da temperatura principal", station_payload.get("temp_src"), ""),
+            ("Tendência da pressão", station_payload.get("pres_tend"), ""),
+            ("Estado de luminosidade", station_payload.get("luz"), ""),
+            ("Indicador do MQ-135", station_payload.get("ar"), ""),
+            ("Volume de chuva desde o boot do ESP32", station_payload.get("mm"), "mm"),
+            ("Chuva acumulada hoje", station_payload.get("chuva_hoje"), "mm"),
+            ("Chuva na última hora", station_payload.get("chuva_1h"), "mm"),
+            ("Intensidade estimada da chuva", station_payload.get("chuva_taxa"), "mm/h"),
+            ("Classificação da intensidade da chuva", station_payload.get("chuva_int"), ""),
+            ("Tempo desde o último pulso do pluviômetro", station_payload.get("chuva_ult"), "segundos"),
+            ("Último horário informado pela estação", station_payload.get("hora"), ""),
+            ("Tempo de atividade do ESP32", station_payload.get("up"), "segundos"),
+        ]
+        lines.append("Detalhes adicionais do snapshot atual do firmware:")
+        for label, value, unit in extra_fields:
+            if value is not None:
+                suffix = f" {unit}" if unit else ""
+                lines.append(f"- {label}: {value}{suffix}.")
+        if station_payload.get("hora_ok") is not True:
+            lines.append("- O relógio da estação ainda não sincronizou via NTP; não afirme que a hora local do ESP32 é válida.")
+        if station_payload.get("calib") is not True:
+            lines.append("- O pluviômetro não está calibrado; não informe volume em milímetros como medição válida.")
+
+    if history_readings is not None:
+        if len(history_readings) > 1:
+            lines.append("Histórico recente armazenado no SQLite (da mais recente para a mais antiga):")
+            for item in history_readings[:5]:
+                t_val = item.get("temperature_dht_c") if item.get("dht_valid") else item.get("temperature_bmp_c")
+                h_val = item.get("humidity_percent") if item.get("dht_valid") else None
+                p_val = item.get("pressure_hpa") if item.get("bmp_valid") else None
+                lines.append(
+                    f"  * {item.get('received_at')}: temp={t_val if t_val is not None else 'indisponivel'} °C, "
+                    f"umid={h_val if h_val is not None else 'indisponivel'} %, "
+                    f"pres={p_val if p_val is not None else 'indisponivel'} hPa"
+                )
+        else:
+            lines.append("Histórico do SQLite: ainda não há leituras anteriores suficientes para comparação temporal.")
+
+    lines.extend([
+        "REGRAS OBRIGATÓRIAS: responda somente com os valores válidos acima; nunca transforme campo ausente em zero; nunca use dados da Open-Meteo como substitutos.",
+        "Para perguntas sobre chuva acumulada na estação, apresente a quantidade de pulsos, o acumulado em mm referente às ÚLTIMAS 5 HORAS e o horário da última atualização. Nunca informe acumulado de 24 horas e nunca confunda o acumulado das últimas 5 horas com o total do dia ou desde o boot.",
+        "A estação física ESP32 NÃO mede velocidade do vento, sensação térmica nem probabilidade de chuva — nunca invente esses valores.",
+        "O MQ-135 fornece apenas leitura analógica/variação relativa, não uma concentração calibrada nem um índice oficial de qualidade do ar.",
+    ])
+    if simulated:
+        lines.append("AVISO: estes valores são simulados para teste. Sempre deixe explícito ao usuário que não são medições reais.")
+    return "\n".join(lines)
+
+
 def build_messages(
     history: list[dict[str, str]],
     message: str,
@@ -1373,27 +1739,22 @@ def build_messages(
     is_greeting_mode: bool = False,
     is_unsupported_historical: bool = False,
     is_conceptual: bool = False,
+    is_arduino_query: bool = False,
+    arduino_reading: dict[str, Any] | None = None,
+    arduino_history: list[dict[str, Any]] | None = None,
+    arduino_rain_5h: dict[str, Any] | None = None,
+    is_station_knowledge: bool = False,
+    is_comparison: bool = False,
 ) -> list[dict[str, str]]:
-    """Monta a pilha de mensagens com instruções, dados meteorológicos e histórico."""
+    """Monta a conversa deixando os dados atuais da estação após o histórico."""
     messages: list[dict[str, str]] = [
         {
             "role": "system",
             "content": SYSTEM_INSTRUCTION,
         },
-        {
-            "role": "system",
-            "content": weather_context(
-                weather=weather,
-                message=message,
-                is_vague=is_vague,
-                is_greeting_mode=is_greeting_mode,
-                is_unsupported_historical=is_unsupported_historical,
-                is_conceptual=is_conceptual,
-            ),
-        },
     ]
 
-    # Previne duplicação da última mensagem do usuário no histórico
+    # Remove a última mensagem do usuário do histórico para não duplicá-la.
     history = history.copy()
     if (
         history
@@ -1402,7 +1763,49 @@ def build_messages(
     ):
         history.pop()
 
+    # O histórico vem antes dos dados atuais: fatos antigos da conversa não
+    # podem se sobrepor à leitura recém-consultada do ESP32.
     messages.extend(history[-MAX_HISTORY_MESSAGES:])
+
+    messages.append({
+        "role": "system",
+        "content": weather_context(
+            weather=weather,
+            message=message,
+            is_vague=is_vague,
+            is_greeting_mode=is_greeting_mode,
+            is_unsupported_historical=is_unsupported_historical,
+            is_conceptual=is_conceptual,
+            is_arduino_query=is_arduino_query,
+            is_station_knowledge=is_station_knowledge,
+        ),
+    })
+
+    if is_comparison or is_arduino_query:
+        messages.append({
+            "role": "system",
+            "content": build_arduino_context(
+                arduino_reading,
+                history_readings=arduino_history,
+                rain_5h_summary=arduino_rain_5h,
+            ),
+        })
+        if is_comparison:
+            messages.append({
+                "role": "system",
+                "content": (
+                    "[MODO COMPARAÇÃO — ESTAÇÃO FÍSICA ESP32 vs OPEN-METEO]: "
+                    "O usuário pediu uma comparação entre as medições da estação física ESP32 e a previsão/API Open-Meteo. "
+                    "Apresente claramente: (1) a medição real registrada pela estação ESP32, (2) o dado/previsão da Open-Meteo "
+                    "e (3) a diferença numérica entre eles quando ambos estiverem disponíveis. "
+                    "Nunca apresente dados da Open-Meteo como se fossem da estação física nem vice-versa."
+                ),
+            })
+    elif is_station_knowledge:
+        messages.append({
+            "role": "system",
+            "content": build_station_knowledge_context(message),
+        })
 
     messages.append({
         "role": "user",
@@ -1447,8 +1850,8 @@ def remember_conversation(
 async def call_groq_resilient(messages: list[dict[str, str]]) -> str:
     """
     Executa a chamada ao Groq com retentativas inteligentes e fallback de modelos.
-    Evita quebras por respostas vazias, tokens esgotados em raciocínio ou quedas temporárias de rede.
-    Otimizado para baixa latência com limite de 300 tokens de conclusão (1 a 3 frases objetivas).
+    Otimizado para baixa latência: usa reasoning_effort='low' em modelos gpt-oss
+    e fallback imediato em caso de erro de rede/capacidade.
     """
     if groq_client is None:
         raise RuntimeError("A chave GROQ_API_KEY não está configurada no backend.")
@@ -1456,13 +1859,20 @@ async def call_groq_resilient(messages: list[dict[str, str]]) -> str:
     last_error: Exception | None = None
 
     for model_name in MODELS_TO_TRY:
+        extra_params: dict[str, Any] = {}
+        max_tokens = 350
+        if "gpt-oss" in model_name:
+            extra_params["reasoning_effort"] = "low"
+            max_tokens = 400
+
         for attempt in range(2):
             try:
                 completion = await groq_client.chat.completions.create(
                     model=model_name,
                     messages=messages,
                     temperature=0.6,
-                    max_completion_tokens=300,
+                    max_completion_tokens=max_tokens,
+                    **extra_params,
                 )
 
                 reply = completion.choices[0].message.content
@@ -1475,10 +1885,11 @@ async def call_groq_resilient(messages: list[dict[str, str]]) -> str:
                 err_str = str(exc).lower()
                 print(f"Falha com modelo {model_name} (tentativa {attempt + 1}): {exc}")
 
-                if "model_not_found" in err_str or "model_decommissioned" in err_str or "404" in err_str:
+                # Em caso de erro de modelo ou erro de requisição/timeout, avança direto para o próximo fallback
+                if any(k in err_str for k in ("model_not_found", "model_decommissioned", "404", "400", "429", "timeout")):
                     break
 
-                await asyncio.sleep(0.2 * (attempt + 1))
+                await asyncio.sleep(0.1)
 
     raise RuntimeError(f"Não foi possível obter resposta dos modelos Groq. Último erro: {last_error}")
 
@@ -1491,22 +1902,170 @@ def error_response(message: str, status_code: int = 500):
 
 
 # ============================================================
+# PONTE DE LEITURA — NOVO FIRMWARE ESP32 (GET /dados)
+# ============================================================
+
+_arduino_poller_task: asyncio.Task | None = None
+
+
+def _station_number(payload: dict[str, Any], key: str) -> float | None:
+    value = payload.get(key)
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        return None
+    return float(value)
+
+
+def _map_station_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
+    """Converte o JSON /dados do firmware novo para o contrato já usado pelo SQLite."""
+    if not isinstance(payload, dict):
+        raise ValueError("A estação não retornou um objeto JSON.")
+
+    age_ms = _station_number(payload, "idade")
+    if age_ms is not None and age_ms > 15000:
+        raise ValueError(f"Snapshot do ESP32 desatualizado ({int(age_ms)} ms).")
+
+    dht_valid = payload.get("dht_ok") is True
+    bmp_valid = payload.get("bmp_ok") is True
+    temp_source = str(payload.get("temp_src") or "")
+    main_temp = _station_number(payload, "temp")
+    bmp_temp = _station_number(payload, "temp_bmp")
+    humidity = _station_number(payload, "umid") if dht_valid else None
+    pressure = _station_number(payload, "pres") if bmp_valid else None
+
+    # O firmware publica a temperatura principal e identifica sua origem.
+    dht_temp = main_temp if dht_valid and temp_source == "dht22" else None
+    if bmp_temp is None and bmp_valid and temp_source == "bmp280":
+        bmp_temp = main_temp
+
+    air_state = str(payload.get("ar") or "sem_dados")
+    mq_value = _station_number(payload, "mq")
+    rain_calibrated = payload.get("calib") is True
+    day_valid = payload.get("dia_ok") is True
+    rain_today = _station_number(payload, "chuva_hoje") if rain_calibrated and day_valid else None
+
+    mapped = {
+        "device_id": "uniatmos-esp32",
+        "temperature_dht_c": dht_temp,
+        "humidity_percent": humidity,
+        "temperature_bmp_c": bmp_temp if bmp_valid else None,
+        "pressure_hpa": pressure,
+        "ldr_raw": _station_number(payload, "ldr"),
+        "ldr_percent": _station_number(payload, "ldr_pct"),
+        "mq135_raw": mq_value,
+        "mq135_millivolts": None,
+        "mq135_ao_millivolts": None,
+        "mq135_warmed_up": mq_value is not None and air_state != "aquecendo",
+        "rain_tip_count": _station_number(payload, "pulsos"),
+        "rainfall_mm": rain_today,
+        "hx711_raw": None,
+        "hx711_enabled": False,
+        "dht_valid": dht_valid,
+        "bmp_valid": bmp_valid,
+        "hx711_valid": False,
+    }
+    return _validate_arduino_payload(mapped)
+
+
+def _poll_arduino_station_once() -> dict[str, Any]:
+    """Consulta o GET /dados do ESP32 e grava o snapshot na tabela exclusiva do Arduino."""
+    if not ARDUINO_STATION_URL:
+        raise RuntimeError("ARDUINO_STATION_URL não está configurada no backend/.env.")
+
+    url = f"{ARDUINO_STATION_URL}/dados"
+    request = UrlRequest(url, headers={"Accept": "application/json", "Cache-Control": "no-cache"})
+    with urlopen(request, timeout=ARDUINO_HTTP_TIMEOUT_SECONDS) as response:
+        if response.status != 200:
+            raise RuntimeError(f"ESP32 respondeu HTTP {response.status}.")
+        raw = response.read(32769)
+    if len(raw) > 32768:
+        raise RuntimeError("Resposta /dados do ESP32 excedeu o limite de 32 KB.")
+
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("O endpoint /dados do ESP32 não retornou JSON válido.") from exc
+
+    normalized = _map_station_snapshot(payload)
+
+    # Se o contador caiu, houve reset manual ou reinicialização do ESP32.
+    # Marca uma nova referência para que a chuva anterior não reapareça no resumo de 5h.
+    previous_reading = get_latest_arduino_reading()
+    previous_count = previous_reading.get("rain_tip_count") if previous_reading else None
+    current_count = normalized.get("rain_tip_count")
+    if (
+        isinstance(previous_count, (int, float))
+        and isinstance(current_count, (int, float))
+        and current_count < previous_count
+    ):
+        set_system_state("arduino_rain_reset_at", datetime.now(TIMEZONE).isoformat())
+
+    reading = save_arduino_reading(
+        normalized,
+        source="esp32",
+        is_simulated=False,
+        station_payload=payload,
+    )
+    return reading
+
+
+async def arduino_station_poller() -> None:
+    """Mantém o histórico da estação atualizado sem bloquear o loop assíncrono do FastAPI."""
+    last_error_log = 0.0
+    connected_logged = False
+    while True:
+        try:
+            await asyncio.to_thread(_poll_arduino_station_once)
+            if not connected_logged:
+                print(f"[Arduino] Comunicação estabelecida com {ARDUINO_STATION_URL}/dados.")
+                connected_logged = True
+            last_error_log = 0.0
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            now = time.monotonic()
+            if now - last_error_log >= 30:
+                print(f"[Arduino] Não foi possível atualizar a estação: {exc}")
+                last_error_log = now
+            connected_logged = False
+        await asyncio.sleep(ARDUINO_POLL_INTERVAL_SECONDS)
+
+
+# ============================================================
 # CICLO DE VIDA DO APLICATIVO (STARTUP / SHUTDOWN)
 # ============================================================
 
 @app.on_event("startup")
 async def on_startup():
-    """Inicializa o banco SQLite e dispara o agendador de atualização meteorológica."""
+    """Inicializa o SQLite e inicia os serviços meteorológicos e da estação física."""
+    global _arduino_poller_task
     print("[UniAtmos] Inicializando banco de dados SQLite (data/weather.db)...")
     init_db()
     start_weather_updater_task()
+    if ARDUINO_STATION_URL:
+        print(
+            f"[Arduino] Leitura automática habilitada: {ARDUINO_STATION_URL}/dados "
+            f"(intervalo de {ARDUINO_POLL_INTERVAL_SECONDS:g}s)."
+        )
+        _arduino_poller_task = asyncio.create_task(arduino_station_poller())
+    else:
+        print("[Arduino] ARDUINO_STATION_URL não configurada; recebimento POST e simulador continuam disponíveis.")
 
 
 @app.on_event("shutdown")
 async def on_shutdown():
-    """Encerra a tarefa periódica em segundo plano de forma limpa."""
-    print("[UniAtmos] Encerrando serviço de atualização em segundo plano...")
+    """Encerra as tarefas em segundo plano de forma limpa."""
+    global _arduino_poller_task
+    print("[UniAtmos] Encerrando serviços em segundo plano...")
     stop_weather_updater_task()
+    if _arduino_poller_task is not None:
+        _arduino_poller_task.cancel()
+        try:
+            await _arduino_poller_task
+        except asyncio.CancelledError:
+            pass
+        _arduino_poller_task = None
 
 
 # ============================================================
@@ -1565,6 +2124,168 @@ async def api_weather_update_now():
     return res
 
 
+def _validate_arduino_payload(body: dict[str, Any]) -> dict[str, Any]:
+    """Valida e normaliza os campos enviados pelo ESP32 antes de gravar no SQLite."""
+    ranges = {
+        "temperature_dht_c": (-40, 80),
+        "humidity_percent": (0, 100),
+        "temperature_bmp_c": (-40, 85),
+        "pressure_hpa": (300, 1100),
+        "ldr_raw": (0, 4095),
+        "ldr_percent": (0, 100),
+        "mq135_raw": (0, 4095),
+        "mq135_millivolts": (0, 5000),
+        "mq135_ao_millivolts": (0, 7500),
+        "rain_tip_count": (0, 4294967295),
+        "rainfall_mm": (0, 1000000),
+        "hx711_raw": (-2147483648, 2147483647),
+    }
+    normalized: dict[str, Any] = {
+        "device_id": str(body.get("device_id") or "uniatmos-esp32")[:64],
+    }
+    for field, (minimum, maximum) in ranges.items():
+        value = body.get(field)
+        if value is None:
+            normalized[field] = None
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"O campo '{field}' precisa ser numérico ou null.")
+        number = float(value)
+        if not math.isfinite(number) or number < minimum or number > maximum:
+            raise ValueError(f"O campo '{field}' está fora do intervalo permitido ({minimum} a {maximum}).")
+        normalized[field] = int(number) if field in {"ldr_raw", "mq135_raw", "mq135_millivolts", "mq135_ao_millivolts", "rain_tip_count", "hx711_raw"} else number
+
+    for field in ("mq135_warmed_up", "hx711_enabled", "dht_valid", "bmp_valid", "hx711_valid"):
+        value = body.get(field, False)
+        if not isinstance(value, bool):
+            raise ValueError(f"O campo '{field}' precisa ser booleano.")
+        normalized[field] = value
+
+    measurement_fields = list(ranges)
+    if not any(normalized.get(field) is not None for field in measurement_fields):
+        raise ValueError("A leitura não contém nenhuma medição válida.")
+    return normalized
+
+
+@app.post("/api/arduino/readings")
+async def api_arduino_receive_reading(request: Request):
+    """Recebe uma leitura do ESP32 e a salva na tabela exclusiva da estação."""
+    if ARDUINO_API_KEY:
+        supplied_key = request.headers.get("x-api-key", "")
+        if not hmac.compare_digest(supplied_key, ARDUINO_API_KEY):
+            return error_response("Chave de acesso do Arduino inválida.", 401)
+
+    try:
+        body = await request.json()
+    except Exception:
+        return error_response("O corpo da requisição não é um JSON válido.", 400)
+    if not isinstance(body, dict):
+        return error_response("Formato de leitura inválido.", 400)
+
+    try:
+        normalized = _validate_arduino_payload(body)
+    except ValueError as exc:
+        return error_response(str(exc), 422)
+
+    simulated = body.get("is_simulated", False)
+    if not isinstance(simulated, bool):
+        return error_response("O campo 'is_simulated' precisa ser booleano.", 422)
+    source = "simulation" if simulated else "esp32"
+    reading = save_arduino_reading(normalized, source=source, is_simulated=simulated)
+    return {"success": True, "message": "Leitura da estação armazenada.", "reading": reading}
+
+
+@app.post("/api/arduino/sync")
+async def api_arduino_sync():
+    """Força uma consulta imediata ao firmware novo, útil para diagnóstico."""
+    if not ARDUINO_STATION_URL:
+        return error_response("Configure ARDUINO_STATION_URL no backend/.env.", 503)
+    try:
+        reading = await asyncio.to_thread(_poll_arduino_station_once)
+        return {"success": True, "message": "Leitura obtida diretamente do ESP32.", "reading": reading}
+    except Exception as exc:
+        print(f"[Arduino] Falha na sincronização manual: {exc}")
+        return error_response(f"Não foi possível consultar o ESP32: {exc}", 502)
+
+@app.post("/api/arduino/reset")
+async def api_arduino_reset(request: Request):
+    """Solicita o reset dos acumulados do pluviômetro no ESP32."""
+
+    if not ARDUINO_STATION_URL:
+        return error_response("Configure ARDUINO_STATION_URL no backend/.env.", 503)
+
+    try:
+        body = await request.json()
+    except Exception:
+        return error_response("Envie um JSON com confirm=true.", 400)
+
+    if not isinstance(body, dict) or body.get("confirm") is not True:
+        return error_response(
+            "Reset não autorizado. Envie confirm=true para confirmar.",
+            400,
+        )
+
+    def perform_reset():
+        url = f"{ARDUINO_STATION_URL}/reset-pluviometro"
+
+        reset_request = UrlRequest(
+            url,
+            data=b"",
+            headers={"Accept": "application/json"},
+            method="POST",
+        )
+
+        with urlopen(
+            reset_request,
+            timeout=ARDUINO_HTTP_TIMEOUT_SECONDS,
+        ) as response:
+            if response.status != 200:
+                raise RuntimeError(f"ESP32 respondeu HTTP {response.status}.")
+
+            payload = json.loads(response.read(8193).decode("utf-8"))
+
+        if not isinstance(payload, dict) or payload.get("success") is not True:
+            raise RuntimeError("O ESP32 não confirmou a solicitação de reset.")
+
+        time.sleep(1.2)
+
+        reading = _poll_arduino_station_once()
+        return reading
+
+    try:
+        reading = await asyncio.to_thread(perform_reset)
+
+        return {
+            "success": True,
+            "message": "Reset do pluviômetro executado. Histórico preservado.",
+            "reading": reading,
+        }
+
+    except Exception as exc:
+        print(f"[Arduino] Falha no reset do pluviômetro: {exc}")
+        return error_response(
+            f"Não foi possível concluir o reset: {exc}",
+            502,
+        )
+
+
+@app.get("/api/arduino/latest")
+async def api_arduino_latest():
+    reading = get_latest_arduino_reading()
+    return {"available": reading is not None, "reading": reading}
+
+
+@app.get("/api/arduino/history")
+async def api_arduino_history(limit: int = 50):
+    safe_limit = max(1, min(500, limit))
+    return {"readings": get_arduino_readings_history(safe_limit), "health": get_arduino_health()}
+
+
+@app.get("/api/arduino/health")
+async def api_arduino_status():
+    return get_arduino_health()
+
+
 @app.post("/api/chat")
 async def api_chat(request: Request):
     if groq_client is None:
@@ -1602,11 +2323,54 @@ async def api_chat(request: Request):
     is_unsupported_hist = is_unsupported_historical_query(message)
     is_conceptual = is_conceptual_or_explanatory_question(message)
 
-    # 2. Identificação dos tópicos da pergunta para controle estrito de gráficos
-    chart_topics = detect_chart_topics(message)
+    # 2. Seleção inteligente de fonte no backend (antes de enviar ao Groq)
+    comparison_query = is_comparison_query(message, history) and not is_vague and not is_greet
+    arduino_query = (not comparison_query) and is_arduino_data_query(message, history) and not is_vague
+    station_knowledge_query = (
+        (not comparison_query)
+        and (not arduino_query)
+        and is_station_knowledge_query(message)
+        and not is_vague
+        and not is_greet
+    )
 
-    # 3. Consulta os dados meteorológicos atuais e previsão de Sorocaba
-    weather = await get_weather()
+    needs_arduino = comparison_query or arduino_query
+    needs_open_meteo = (
+        comparison_query
+        or (
+            not arduino_query
+            and not station_knowledge_query
+            and not is_vague
+            and not is_greet
+            and not is_conceptual
+            and not is_unsupported_hist
+        )
+    )
+
+    chart_topics = (
+        []
+        if (arduino_query or station_knowledge_query or is_vague or is_greet or is_conceptual or is_unsupported_hist)
+        else detect_chart_topics(message)
+    )
+
+    # 3. Consulta somente a(s) fonte(s) necessária(s) em paralelo quando for comparação
+    weather = await get_weather() if needs_open_meteo else None
+    arduino_reading = None
+    arduino_history = None
+    arduino_rain_5h = None
+    if needs_arduino:
+        if ARDUINO_STATION_URL:
+            try:
+                arduino_reading = await asyncio.to_thread(_poll_arduino_station_once)
+            except Exception as exc:
+                print(f"[Arduino] Consulta ao vivo falhou; usando a última leitura salva: {exc}")
+                arduino_reading = await asyncio.to_thread(get_latest_arduino_reading)
+        else:
+            arduino_reading = await asyncio.to_thread(get_latest_arduino_reading)
+
+        arduino_rain_5h = await asyncio.to_thread(get_arduino_rain_5h_summary)
+        if _wants_arduino_history(message):
+            arduino_history = await asyncio.to_thread(get_arduino_readings_history, 5)
 
     # 4. Monta a estrutura da conversa
     messages = build_messages(
@@ -1617,6 +2381,12 @@ async def api_chat(request: Request):
         is_greeting_mode=is_greet,
         is_unsupported_historical=is_unsupported_hist,
         is_conceptual=is_conceptual,
+        is_arduino_query=arduino_query,
+        arduino_reading=arduino_reading,
+        arduino_history=arduino_history,
+        arduino_rain_5h=arduino_rain_5h,
+        is_station_knowledge=station_knowledge_query,
+        is_comparison=comparison_query,
     )
 
     try:
@@ -1637,12 +2407,28 @@ async def api_chat(request: Request):
 
         primary_chart_topic = chart_topics[0] if chart_topics else None
 
+        if comparison_query:
+            data_source = "arduino+open-meteo"
+        elif arduino_query:
+            data_source = "arduino"
+        elif station_knowledge_query:
+            data_source = "station-knowledge"
+        elif needs_open_meteo and weather is not None:
+            data_source = "open-meteo"
+        else:
+            data_source = None
+
         return {
             "reply": reply,
             "response": reply,
             "weather": weather if chart_topics else None,
             "chartTopic": primary_chart_topic,
             "chartTopics": chart_topics,
+            "dataSource": data_source,
+            "arduino": (
+                {key: value for key, value in arduino_reading.items() if key != "station_payload_json"}
+                if needs_arduino and arduino_reading else None
+            ),
         }
 
     except Exception as exc:

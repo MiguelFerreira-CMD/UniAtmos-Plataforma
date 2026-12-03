@@ -1,12 +1,14 @@
-# 🌦️ Estação Meteorológica — ESP32
+# 🌦️ Estação Meteorológica — ESP32 | UniAtmos
 
 ## 1. Sobre
 
 Este projeto consiste no desenvolvimento de uma estação meteorológica utilizando uma placa ESP32 e diferentes sensores para monitoramento de condições ambientais.
 
-O sistema realiza leituras periódicas de temperatura, umidade, pressão atmosférica, luminosidade, qualidade do ar e precipitação de chuva.
+A estação realiza leituras periódicas de temperatura, umidade, pressão atmosférica, luminosidade, informações relacionadas à qualidade do ar e precipitação de chuva.
 
-As informações são processadas pela ESP32 e apresentadas em tempo real por meio do Monitor Serial da Arduino IDE.
+Os dados são processados pela ESP32 e disponibilizados por meio de um servidor HTTP integrado ao firmware, permitindo que o backend Python/FastAPI do UniAtmos consulte as informações pela rede Wi-Fi.
+
+O sistema também apresenta informações pelo Monitor Serial para facilitar o acompanhamento e a identificação de possíveis problemas.
 
 ## 2. Hardware utilizado
 
@@ -18,7 +20,8 @@ As informações são processadas pela ESP32 e apresentadas em tempo real por me
 | MQ-135 | Leitura analógica relacionada à qualidade do ar |
 | LDR | Detecção de luminosidade |
 | Reed Switch | Detecção das basculadas do pluviômetro |
-| HX711 (opcional) | Leitura de célula de carga |
+
+O HX711 não está implementado na versão atual do firmware.
 
 ## 3. Mapeamento dos pinos
 
@@ -28,14 +31,14 @@ A configuração dos pinos está definida diretamente no código-fonte.
 |---|---:|
 | SDA (BMP280) | 21 |
 | SCL (BMP280) | 22 |
-| DHT22 | 17 |
+| DHT22 | 4 |
 | LDR | 34 |
 | MQ-135 | 35 |
-| Reed Switch | 27 |
-| HX711 DT | 16 |
-| HX711 SCK | 4 |
+| Reed Switch | 16 |
 
 O BMP280 utiliza comunicação I2C, configurada no endereço `0x76`.
+
+**Atenção:** confira sempre as definições do arquivo `.ino` antes de realizar as conexões físicas.
 
 ## 4. Funcionamento dos sensores
 
@@ -43,9 +46,9 @@ O BMP280 utiliza comunicação I2C, configurada no endereço `0x76`.
 
 Realiza a medição da temperatura ambiente em graus Celsius (°C) e da umidade relativa do ar (%).
 
-- Intervalo de leitura: 2,5 segundos.
+- Intervalo de leitura: conforme configuração do firmware.
 - Validação dos valores recebidos.
-- Tolerância a falhas ocasionais de leitura.
+- Tratamento de falhas de leitura.
 
 ### BMP280 — Pressão atmosférica
 
@@ -53,8 +56,8 @@ Responsável por medir a pressão atmosférica e também a temperatura.
 
 - Pressão apresentada em hPa.
 - Temperatura apresentada em °C.
-- Intervalo de leitura: 2 segundos.
-- Nova tentativa de inicialização a cada 10 segundos caso o sensor não seja encontrado.
+- Comunicação I2C.
+- Endereço configurado: `0x76`.
 
 A pressão registrada corresponde à pressão medida na estação, sem redução ao nível do mar.
 
@@ -62,24 +65,22 @@ A pressão registrada corresponde à pressão medida na estação, sem redução
 
 Realiza a leitura analógica do sensor MQ-135, utilizando o conversor ADC da ESP32.
 
-O sistema apresenta:
+O sistema pode apresentar:
 - Valor bruto do ADC.
 - Tensão medida no GPIO35.
 - Tensão estimada na saída analógica do módulo.
 
-**Importante:** o código apresenta leituras brutas e tensões. Ele não realiza calibração nem calcula concentrações de gases em ppm.
-
-O sensor possui tempo mínimo de aquecimento de 2 minutos, sendo recomendado um período inicial de estabilização de 24 a 48 horas.
+**Importante:** a leitura analógica não representa automaticamente uma concentração precisa de gases em ppm nem um índice oficial de qualidade do ar. Para isso seriam necessários procedimentos de calibração e validação adequados.
 
 ### LDR — Luminosidade
 
 Responsável por detectar a intensidade de luz no ambiente.
 
-- Leitura analógica de 12 bits.
-- Conversão para percentual de 0% a 100%.
-- Intervalo de leitura: 1 segundo.
+- Leitura analógica.
+- Conversão para percentual, conforme calibração do firmware.
+- Valores de calibração definidos no código.
 
-A calibração pode ser ajustada conforme as condições de iluminação utilizando os valores `LDR_ADC_DARK` e `LDR_ADC_BRIGHT`.
+A leitura representa uma estimativa relativa de luminosidade, não uma medição profissional em lux.
 
 ### Pluviômetro — Reed Switch
 
@@ -87,119 +88,124 @@ O pluviômetro utiliza um interruptor magnético Reed Switch para detectar cada 
 
 A cada basculada identificada, o sistema incrementa um contador.
 
-**Configuração atual:**
-- Pino: GPIO27.
-- Calibração: 0,64 mm por basculada.
-- Debounce: 100 ms.
-- Detecção por interrupção.
+A precipitação acumulada é calculada utilizando a quantidade de basculadas e o fator de calibração configurado no firmware.
 
-O volume acumulado é calculado pela quantidade de basculadas multiplicada pelo valor de calibração.
+**Atenção:** o fator de calibração deve ser validado com o pluviômetro físico. O valor configurado no código não substitui a calibração experimental do equipamento.
 
-Exemplo:
+## 5. Comunicação com o UniAtmos
 
-- 1 basculada = 0,64 mm.
-- 5 basculadas = 3,20 mm.
-- 10 basculadas = 6,40 mm.
+A ESP32 disponibiliza um servidor HTTP para permitir que o backend consulte as informações meteorológicas.
 
-### HX711 — Célula de carga (opcional)
+A comunicação ocorre pela rede Wi-Fi.
 
-O código possui suporte para o módulo HX711, permitindo realizar leituras brutas de uma célula de carga.
+### Endpoints disponibilizados
 
-Por padrão, essa funcionalidade está desativada.
+| Endpoint | Função |
+|---|---|
+| `GET /dados` | Disponibiliza as leituras atuais da estação |
+| `GET /historico` | Disponibiliza o histórico de medições mantido pelo firmware |
 
-Para ativá-la, altere:
+O backend FastAPI consulta os dados disponibilizados pela ESP32, valida as informações e realiza o armazenamento no SQLite.
 
-```cpp
-#define ENABLE_HX711 0
-```
+O chatbot Atmos pode consultar os dados armazenados pelo backend para responder perguntas sobre as medições da estação.
 
-Para:
+A comunicação depende de:
+- ESP32 conectada à rede Wi-Fi.
+- Backend configurado com o endereço da estação.
+- Endpoints disponíveis.
+- Estrutura de dados compatível entre firmware e backend.
 
-```cpp
-#define ENABLE_HX711 1
-```
+## 6. Bibliotecas necessárias
 
-## 5. Bibliotecas necessárias
+As bibliotecas utilizadas pelo firmware devem ser conferidas no arquivo `platformio.ini`.
 
-Instale as seguintes bibliotecas pelo Gerenciador de Bibliotecas da Arduino IDE:
+Entre as dependências do projeto estão:
 
 - DHT sensor library — Adafruit.
 - Adafruit Unified Sensor.
 - Adafruit BMP280 Library.
-- Adafruit BusIO (dependência do BMP280).
-- HX711 Arduino Library — Bogdan Necula (somente se habilitar o HX711).
+- Adafruit BusIO.
 
-As bibliotecas `Arduino.h`, `Wire.h` e `esp_timer.h` fazem parte do ambiente de desenvolvimento ESP32.
+As bibliotecas de Wi-Fi, HTTP, servidor web, I2C e funcionalidades básicas são fornecidas pelo framework Arduino para ESP32.
 
-## 6. Configuração da Arduino IDE
+## 7. Compilação com PlatformIO
 
-Para compilar e gravar o programa:
+O projeto utiliza PlatformIO com a placa ESP32 Dev Module e framework Arduino.
 
-1. Instale a Arduino IDE.
-2. Instale o pacote de placas ESP32 da Espressif Systems.
-3. Selecione a placa **ESP32 Dev Module**.
-4. Instale as bibliotecas necessárias.
-5. Abra o arquivo `.ino`.
-6. Selecione a porta COM correspondente à placa.
-7. Compile e envie o código para a ESP32.
+Para compilar, abra o terminal na pasta `arduino` e execute:
 
-## 7. Monitor Serial
+```bash
+pio run
+```
 
-Após carregar o programa, abra o Monitor Serial da Arduino IDE.
+A compilação bem-sucedida gera o firmware em:
 
-Configure a velocidade para:
+```text
+.pio/build/esp32dev/firmware.bin
+```
+
+Para gravar o firmware, conecte a placa ESP32 e execute:
+
+```bash
+pio run -t upload
+```
+
+A gravação depende da conexão física e da identificação correta da porta serial.
+
+## 8. Monitor Serial
+
+Após carregar o programa, abra um monitor serial com velocidade de:
 
 ```text
 115200 baud
 ```
 
-O sistema apresenta um relatório a cada 5 segundos, contendo:
+O monitor permite acompanhar a inicialização da estação, o estado dos sensores, as leituras e possíveis problemas de conexão.
 
-- Temperatura do DHT22.
-- Umidade do DHT22.
-- Temperatura do BMP280.
-- Pressão atmosférica.
-- Luminosidade.
-- Leitura analógica do MQ-135.
-- Chuva acumulada.
-- Total de basculadas do pluviômetro.
-- Estado do HX711, quando habilitado.
+## 9. Integração com o backend
 
-## 8. Intervalos de atualização
+O backend do UniAtmos utiliza Python e FastAPI.
 
-| Sensor / Processo | Intervalo |
-|---|---:|
-| DHT22 | 2,5 segundos |
-| BMP280 | 2 segundos |
-| LDR | 1 segundo |
-| MQ-135 | 1 segundo |
-| HX711 | 1 segundo |
-| Relatório Serial | 5 segundos |
+A integração permite:
 
-## 9. Estrutura do projeto
+1. Consultar os dados disponibilizados pelo ESP32.
+2. Validar as informações recebidas.
+3. Armazenar as leituras no SQLite.
+4. Consultar o histórico da estação.
+5. Verificar a disponibilidade da estação.
+6. Disponibilizar os dados para o chatbot Atmos.
+
+Os dados da estação devem permanecer identificados separadamente dos dados meteorológicos obtidos pela Open-Meteo.
+
+Leituras simuladas não devem ser apresentadas como medições reais do hardware.
+
+## 10. Estrutura do projeto
 
 ```text
 arduino/
 │
 ├── README.md
-│
-└── estacao_meteorologica.ino
+├── platformio.ini
+├── estacao_meteorologica_integrada.ino
+├── src/
+│   └── main.cpp
+└── .pio/
+    └── build/
 ```
 
-## 10. Arquivo principal
+A pasta `.pio` é gerada automaticamente pelo PlatformIO durante a compilação.
 
-O arquivo `estacao_meteorologica.ino` contém toda a programação da estação meteorológica, incluindo:
+## 11. Observações importantes
 
-- Inicialização dos sensores.
-- Configuração dos pinos GPIO.
-- Coleta e validação das informações.
-- Processamento das leituras.
-- Contabilização da precipitação.
-- Controle dos intervalos de atualização.
-- Exibição dos resultados no Monitor Serial.
+- A precisão das medições depende dos sensores e de sua calibração.
+- O MQ-135 fornece leituras analógicas que exigem calibração para interpretações quantitativas.
+- O LDR fornece uma leitura relativa de luminosidade.
+- O pluviômetro precisa de calibração física.
+- A disponibilidade dos dados depende da conexão Wi-Fi e do backend.
+- A compilação do firmware não comprova o funcionamento físico dos sensores.
 
 ---
 
 **Projeto UniAtmos — Estação Meteorológica**
 
-Desenvolvido para monitoramento de condições ambientais utilizando ESP32 e sensores meteorológicos.
+Desenvolvido para monitoramento de condições ambientais utilizando ESP32, sensores e integração com uma aplicação meteorológica acadêmica.

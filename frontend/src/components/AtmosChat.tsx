@@ -761,7 +761,7 @@ export function AtmosChat({
 
     const history = messages
       .filter((msg) => msg.id !== "initial")
-      .slice(-20)
+      .slice(-10)
       .map((msg) => ({
         role: msg.sender === "user" ? "user" : "model",
         text: msg.text,
