@@ -102,8 +102,8 @@ constexpr uint8_t ADC_OVERSAMPLES = 8;   // leituras rápidas promediadas a cada
 //  4) LDR — LUMINOSIDADE (valores ADC brutos, 12 bits)
 //     ADC maior = ambiente mais escuro.
 // =============================================================================
-constexpr float LDR_ADC_DARK_REFERENCE   = 2920.0f;
-constexpr float LDR_ADC_BRIGHT_REFERENCE = 2659.0f;
+constexpr float LDR_ADC_DARK_REFERENCE   = 2420.0f;
+constexpr float LDR_ADC_BRIGHT_REFERENCE = 1959.0f;
 
 constexpr float LDR_THRESHOLD_ADC =
     (LDR_ADC_DARK_REFERENCE + LDR_ADC_BRIGHT_REFERENCE) / 2.0f;
