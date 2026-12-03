@@ -61,8 +61,8 @@ constexpr uint8_t BMP280_REG_CHIP_ID      = 0xD0;   // registrador de identifica
 // =============================================================================
 //  2) WI-FI E SERVIDOR WEB
 // =============================================================================
-const char* WIFI_SSID     = "ANGIE";
-const char* WIFI_PASSWORD = "34490755864";
+const char* WIFI_SSID     = "Holanda";
+const char* WIFI_PASSWORD = "Holanda1";
 
 constexpr const char* STATION_HOSTNAME = "estacao-meteo";  // http://estacao-meteo.local
 constexpr uint16_t HTTP_PORT = 80;
