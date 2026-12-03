@@ -34,6 +34,7 @@ interface AtmosChatProps {
   theme: ThemeColors;
   isExpanded?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
+  onUserMessageSent?: (hasSent: boolean) => void;
   onAtmosSpeakingChange?: (isSpeaking: boolean) => void;
 }
 
@@ -663,6 +664,7 @@ export function AtmosChat({
   theme,
   isExpanded: externalIsExpanded,
   onExpandedChange,
+  onUserMessageSent,
   onAtmosSpeakingChange,
 }: AtmosChatProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([
@@ -700,6 +702,8 @@ export function AtmosChat({
   const maxRecordingTimerRef = useRef<number | null>(null);
   const baseTextRef = useRef<string>("");
 
+  const hasUserSentMessage = messages.some((msg) => msg.sender === "user");
+
   const isChatExpanded =
     externalIsExpanded !== undefined
       ? externalIsExpanded
@@ -708,6 +712,10 @@ export function AtmosChat({
   useEffect(() => {
     onExpandedChange?.(messages.length > 1);
   }, [messages.length, onExpandedChange]);
+
+  useEffect(() => {
+    onUserMessageSent?.(hasUserSentMessage);
+  }, [hasUserSentMessage, onUserMessageSent]);
 
   useEffect(() => {
     onAtmosSpeakingChange?.(isLoading || speakingMessageId !== null);
@@ -1161,7 +1169,7 @@ export function AtmosChat({
       <div
         className={`w-full bg-white rounded-2xl sm:rounded-3xl border border-[#E2E1DF] p-4 sm:p-6 flex flex-col justify-between transition-all duration-500 ease-out shadow-[0_8px_30px_rgba(0,0,0,0.04)] ${
           isChatExpanded
-            ? "min-h-[460px] sm:min-h-[520px] lg:min-h-[560px] max-h-[78vh]"
+            ? "min-h-[68vh] sm:min-h-[70vh] lg:min-h-[560px] max-h-[78vh]"
             : "min-h-[175px] sm:min-h-[190px]"
         }`}
         style={{
