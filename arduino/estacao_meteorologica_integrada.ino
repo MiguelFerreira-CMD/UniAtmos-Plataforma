@@ -446,6 +446,7 @@ bool         gMqBaselineCaptured = false;
 // Reed Switch (compartilhado com a interrupção)
 portMUX_TYPE      gReedMux = portMUX_INITIALIZER_UNLOCKED;
 volatile uint32_t gReedPulseCount = 0;
+uint32_t gRainPulseOffset = 0;             // totalizador preservado quando o contador desde o boot e zerado
 volatile int64_t  gReedLastPulseUs = 0;
 volatile int64_t  gReedLastChangeUs = 0;
 volatile bool     gReedLastLevelHigh = true;
@@ -469,7 +470,7 @@ struct DailyStats {
   uint32_t tMinAt = 0, tMaxAt = 0;
   bool     hasHum = false;
   float    hMin = NAN, hMax = NAN;
-  uint32_t pulsesBase = 0;                // pulsos no início do dia
+  uint32_t pulsesBase = 0;                // totalizador no início do dia
   float    rateMax = 0.0f;                // maior intensidade do dia (mm/h)
 };
 DailyStats gDaily;
@@ -584,36 +585,22 @@ void processRainReset() {
   const int64_t nowUs = esp_timer_get_time();
   const bool levelHigh = (digitalRead(PIN_REED) == HIGH);
 
-  // Zera o contador e os registros recentes do pluviômetro.
+  // Zera o contador desde o boot e limpa a indicação de "chuva recente".
+  // O anel de horários dos pulsos NÃO é apagado: os acumulados históricos
+  // da última hora/24 h e do dia continuam preservados.
   portENTER_CRITICAL(&gReedMux);
-
+  const uint32_t previousPulses = gReedPulseCount;
   gReedPulseCount = 0;
   gReedLastPulseUs = 0;
   gReedLastChangeUs = nowUs;
   gReedLastLevelHigh = levelHigh;
-  gReedPulseLogHead = 0;
-
-  for (size_t i = 0; i < RAIN_PULSE_LOG_SIZE; i++) {
-    gReedPulseLogUs[i] = 0;
-  }
-
   portEXIT_CRITICAL(&gReedMux);
 
-  // Reinicia os acumulados diários relacionados à chuva.
-  gDaily.pulsesBase = 0;
-  gDaily.rateMax = 0.0f;
+  // O totalizador mantém os acumulados históricos (1 h/24 h e do dia)
+  // contínuos, enquanto o contador público desde o boot volta a zero.
+  gRainPulseOffset += previousPulses;
 
-  // Reinicia somente a referência de chuva do histórico.
-  // Temperatura, umidade, pressão, LDR e MQ-135 são preservados.
-  if (xSemaphoreTake(gDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-    for (size_t i = 0; i < HISTORY_SIZE; i++) {
-      gHistory[i].rainPulses = 0;
-    }
-
-    xSemaphoreGive(gDataMutex);
-  }
-
-  Serial.println("[CHUVA] Contador e acumulados do pluviometro zerados.");
+  Serial.println("[CHUVA] Contador zerado e indicacao de chuva recente limpa; acumulados historicos preservados.");
 
   // Atualiza e publica imediatamente o snapshot.
   gLastSnapshot = buildSnapshot();
@@ -647,8 +634,8 @@ void processSerialCommands() {
       if (strcmp(command, "ajuda") == 0) {
         Serial.println("\n=== COMANDOS DA ESTACAO ===");
         Serial.println("ajuda        - Lista os comandos");
-        Serial.println("reset chuva  - Zera somente os dados da chuva");
-        Serial.println("reset geral  - Mesmo reset: somente dados da chuva");
+        Serial.println("reset chuva  - Zera o contador desde o boot; preserva o historico");
+        Serial.println("reset geral  - Mesmo comportamento: zera o contador desde o boot");
         Serial.println("===========================");
       } else if (strcmp(command, "reset chuva") == 0 ||
                  strcmp(command, "reset geral") == 0 ||
@@ -914,6 +901,7 @@ void applyClockAndDaily(WeatherSnapshot& s) {
   if (!s.timeSynced) return;
   const time_t now = time(nullptr);
   s.epoch = (uint32_t)now;
+  const uint32_t cumulativePulses = s.pulses + gRainPulseOffset;
   struct tm tmv;
   localtime_r(&now, &tmv);
   const int key = (tmv.tm_year + 1900) * 10000 + (tmv.tm_mon + 1) * 100 + tmv.tm_mday;
@@ -925,7 +913,7 @@ void applyClockAndDaily(WeatherSnapshot& s) {
     const uint32_t secsToday = (uint32_t)tmv.tm_hour * 3600u + (uint32_t)tmv.tm_min * 60u + (uint32_t)tmv.tm_sec;
     // Na 1ª sincronização, se a estação já estava ligada antes da meia-noite, os pulsos
     // anteriores não podem ser atribuídos a "hoje": o dia começa a contar daqui.
-    gDaily.pulsesBase = (firstSync && s.uptimeS <= secsToday) ? 0 : s.pulses;
+    gDaily.pulsesBase = (firstSync && s.uptimeS <= secsToday) ? 0 : cumulativePulses;
   }
 
   if (!isnan(s.temperatureC)) {
@@ -944,7 +932,9 @@ void applyClockAndDaily(WeatherSnapshot& s) {
   if (gDaily.hasTemp) { s.tMinC = gDaily.tMin; s.tMaxC = gDaily.tMax; s.tMinAt = gDaily.tMinAt; s.tMaxAt = gDaily.tMaxAt; }
   if (gDaily.hasHum)  { s.hMinPct = gDaily.hMin; s.hMaxPct = gDaily.hMax; }
   if (s.rainCalibrated) {
-    const uint32_t today = (s.pulses >= gDaily.pulsesBase) ? (s.pulses - gDaily.pulsesBase) : s.pulses;
+    const uint32_t today = (cumulativePulses >= gDaily.pulsesBase)
+                               ? (cumulativePulses - gDaily.pulsesBase)
+                               : cumulativePulses;
     s.rainTodayMm = (float)today * RAIN_MM_PER_PULSE;
     s.rateMaxTodayMmH = gDaily.rateMax;
   }
@@ -1009,7 +999,7 @@ WeatherSnapshot buildSnapshot() {
   s.pulses = pulses;
   s.rainCalibrated = (RAIN_MM_PER_PULSE > 0.0f);
   if (s.rainCalibrated) s.rainMm = (float)pulses * RAIN_MM_PER_PULSE;
-  if (pulses > 0) {
+  if (lastPulseUs > 0) {
     s.hasLastPulse = true;
     const int64_t ageUs = esp_timer_get_time() - lastPulseUs;
     s.secondsSinceLastPulse = (uint32_t)(ageUs / 1000000LL);
@@ -1030,7 +1020,8 @@ WeatherSnapshot buildSnapshot() {
       // Só o loop() escreve em gHistory, então esta leitura é segura aqui.
       uint32_t base24 = 0;
       if (gHistoryCount >= HISTORY_SIZE) base24 = gHistory[gHistoryHead].rainPulses;
-      const uint32_t pulses24 = (pulses >= base24) ? (pulses - base24) : pulses;
+      const uint32_t cumulativePulses = pulses + gRainPulseOffset;
+      const uint32_t pulses24 = (cumulativePulses >= base24) ? (cumulativePulses - base24) : cumulativePulses;
       s.rainLastHourMm = (float)pulses1h * RAIN_MM_PER_PULSE;
       s.rain24hMm = (float)pulses24 * RAIN_MM_PER_PULSE;
       s.rainRateMmH = 0.0f;
@@ -1103,7 +1094,7 @@ void recordHistorySample() {
   h.pressureHpa = s.pressureHpa;
   h.ldrAdc = isnan(s.ldrAdc) ? 0 : (uint16_t)s.ldrAdc;
   h.mqAdc = isnan(s.mqAdc) ? 0 : (uint16_t)s.mqAdc;
-  h.rainPulses = s.pulses;
+  h.rainPulses = s.pulses + gRainPulseOffset;
   if (xSemaphoreTake(gDataMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
     gHistory[gHistoryHead] = h;
     gHistoryHead = (gHistoryHead + 1) % HISTORY_SIZE;
@@ -1403,8 +1394,8 @@ footer{margin-top:18px;font-size:.84rem;color:var(--muted);max-width:70ch}
 </div>
 <p class="foot" id="f-chuva"></p>
 <div class="rain-actions">
-  <button type="button" id="reset-rain" class="btn-reset">Zerar dados da chuva</button>
-  <small id="reset-status" role="status" aria-live="polite">Apaga pulsos e acumulados de chuva; os demais sensores são preservados.</small>
+  <button type="button" id="reset-rain" class="btn-reset">Zerar pulsos desde o boot</button>
+  <small id="reset-status" role="status" aria-live="polite">Zera somente o contador desde o boot; mantém o histórico e os acumulados de chuva.</small>
 </div>
 </article>
 
@@ -1564,14 +1555,14 @@ function hist(){
 }
 var resetButton=$('reset-rain');
 resetButton.addEventListener('click',async function(){
- if(!window.confirm('Zerar pulsos, acumulados e histórico de chuva do ESP32? Os demais sensores e o histórico de pressão/temperatura serão preservados.'))return;
+ if(!window.confirm('Zerar somente o contador de pulsos desde o boot? O histórico recente e os acumulados de chuva serão preservados.'))return;
  resetButton.disabled=true;
  $('reset-status').textContent='Solicitando reset ao ESP32…';
  try{
   var response=await fetch('/reset-pluviometro',{method:'POST',headers:{'Accept':'application/json'}});
   var result=await response.json();
   if(!response.ok||result.success!==true)throw new Error(result.message||'O ESP32 não confirmou o reset.');
-  $('reset-status').textContent='Reset solicitado. Os dados de chuva serão atualizados em instantes.';
+  $('reset-status').textContent='Contador zerado. Histórico e acumulados de chuva preservados.';
   lastHist=0;
   await poll();
  }catch(error){$('reset-status').textContent='Falha no reset: '+error.message;}
@@ -1588,6 +1579,7 @@ async function poll(){
    if(Date.now()-lastHist>HIST_MS){lastHist=Date.now();hist()}
   }catch(e){fails++;if(!loaded||fails>=2)online(false)}
   finally{clearTimeout(to)}
+ }
  setTimeout(poll,REFRESH_MS);
 }
 setInterval(function(){if(lastOk)$('age').textContent='atualizado há '+Math.round((Date.now()-lastOk)/1000)+' s'},1000);
